@@ -29,7 +29,11 @@ The hosted bot serves any channel. No server, no setup on your side:
 2. The bot DMs you your channel's submission link (`t.me/toolchecklab_bot?start=t<id>`); sending content to the bot right away test-submits to your own channel. No link received? Send `/mychannels`, or `/connect @yourchannel`.
 3. Put the link in your channel description or pinned post. Readers submit through it; review cards land in the channel admins' private chats — publish, schedule 1 hour out, reject with a reason, or blacklist, all by button.
 4. `/review`, `/history`, `/stats`, `/scheduled`, `/banned` only ever show your own channel. Review rights follow channel admins in real time.
-5. Remove the bot or demote it and submissions pause automatically; add it back as admin and they resume.
+5. Set your channel's submission format and post footer (both per-channel):
+   - `/setguide <requirements>` (multi-line) — shown to submitters when they open your submission link or switch to your channel. `/guide` views it, `/clearguide` clears it.
+   - `/setfooter <text>` (multi-line) — appended to the bottom of every published post; skipped if the submission already ends with the same text. `/footer` views it, `/clearfooter` clears it.
+   - Managing several channels? Prefix the text with the channel: `/setguide @yourchannel <requirements>`.
+6. Remove the bot or demote it and submissions pause automatically; add it back as admin and they resume.
 
 Channels are isolated: submissions, blacklists, duplicate checks and stats are scoped per channel, and nobody else — including the bot operator — can review your channel's queue.
 
@@ -66,7 +70,8 @@ Review happens in chat, not a web page — no Mini App needs to load. A Mini App
 | Moderation | Per-channel blacklist, rate limits (3/hour, 10/day), duplicate blocking within 7 days |
 | Reliability | Publish failures notify admins by DM and can be retried from `/review`; HTTP 429 backs off using `retry_after` |
 | Stats | Subscriber-count snapshots per channel, approval rate, top tags |
-| Home channel | Footer template (`FOOTER_TEXT`), default link button, optional review-group alerts, Mini App review page |
+| Templates | Per-channel submission guide (`/setguide`) shown at the submission entrance, and per-channel footer (`/setfooter`) appended on publish |
+| Home channel | Default footer (`FOOTER_TEXT`, overridable per channel), default link button, optional review-group alerts, Mini App review page |
 
 Not included: view counts. The Bot API does not expose them, so only subscriber counts are tracked.
 
@@ -83,6 +88,8 @@ Not included: view counts. The Bot API does not expose them, so only subscriber 
 | `/history` | channel admins | Recent review records (`/history 20` for more) |
 | `/stats` | channel admins | Submission stats for your channel |
 | `/scheduled`, `/banned` | channel admins | Scheduled posts / blacklist (read-only) |
+| `/guide`, `/setguide <text>` | channel admins | View/set the submission format reminder (`/clearguide` clears) |
+| `/footer`, `/setfooter <text>` | channel admins | View/set the footer appended on publish (`/clearfooter` clears) |
 
 ## Deploy your own
 

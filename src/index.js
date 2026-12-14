@@ -46,6 +46,14 @@ const submitLink = (env, tenant) => `https://t.me/${botUsername(env)}?start=t${t
 // One tap: pick a channel and add this bot as admin with only Post Messages.
 const addChannelLink = env => `https://t.me/${botUsername(env)}?startchannel&admin=post_messages`;
 const tenantLabel = t => t ? (t.title || (t.username ? '@' + t.username : t.chat_id)) : '';
+const cleanTemplate = (v, max) => String(v || '').replace(/\r\n?/g, '\n').trim().slice(0, max);
+const tenantGuide = tenant => cleanTemplate(tenant?.submit_guide, 1500);
+const tenantFooter = (env, tenant) => cleanTemplate(tenant?.footer_text, 500) ||
+  (!tenant || isLegacy(env, tenant) ? cleanTemplate(env.FOOTER_TEXT, 500) : '');
+function guideBlock(env, tenant) {
+  const guide = tenantGuide(tenant);
+  return guide ? `\n\n投稿要求：\n${guide}` : '';
+}
 async function setUserTarget(env, userId, tenantId) {
   if (!userId || !tenantId) return;
   await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
@@ -57,9 +65,11 @@ function ensureSchema(env) {
   if (!schemaReady) schemaReady = (async () => {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tenants (
       id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL UNIQUE,
-      username TEXT, title TEXT, added_by INTEGER,
+      username TEXT, title TEXT, added_by INTEGER, submit_guide TEXT, footer_text TEXT,
       active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER)`)
       .run();
+    try { await env.DB.prepare('ALTER TABLE tenants ADD COLUMN submit_guide TEXT').run(); } catch {}
+    try { await env.DB.prepare('ALTER TABLE tenants ADD COLUMN footer_text TEXT').run(); } catch {}
     await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username IS NOT NULL').run();
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_prefs (
       user_id INTEGER PRIMARY KEY, tenant_id INTEGER, updated_at INTEGER NOT NULL)`).run();
@@ -166,10 +176,8 @@ function publishText(env,sub,tenant){
   const missing=tags?tags.split(' ').filter(tag=>!t.includes(tag)):[];
   if(missing.length) t+=(t?'\n\n':'')+missing.join(' ');
   if(!sub.anonymous && sub.username) t+=`\n\n投稿：@${sub.username}`;
-  if(!tenant || isLegacy(env,tenant)){
-    const footer=String(env.FOOTER_TEXT||'').trim();
-    if(footer) t+=(t?'\n\n':'')+footer;
-  }
+  const footer=tenantFooter(env,tenant);
+  if(footer && !t.includes(footer)) t+=(t?'\n\n':'')+footer;
   return t;
 }
 const mediaList=sub=>{try{const a=JSON.parse(sub.media_json||'[]');if(Array.isArray(a)&&a.length)return a}catch{} return sub.media_file_id?[{type:sub.media_type,file_id:sub.media_file_id}]:[]};
@@ -328,6 +336,70 @@ async function sendBanned(env, chatId, userId) {
   return send(env, chatId, `黑名单 ${results.length} 人：\n` +
     results.map(r => `${r.user_id} · ${r.tenant_title || r.tenant_username || ''} · ${fmtTime(r.banned_at)}`).join('\n'));
 }
+// Per-channel submission guide and footer template. Admins set them in chat:
+// /setguide 投稿要求...  /setfooter 底部内容...
+// With several channels, prefix the content with @channel (or t<id>).
+const TEMPLATE_KINDS = {
+  guide: { column: 'submit_guide', label: '投稿说明', max: 1500,
+    usage: '/setguide 投稿要求（可多行）',
+    example: '/setguide\n①标题粗体\n②每个段落空一行\n③底部带频道和投稿入口',
+    effect: '投稿人从专属链接进来、或切换到这个频道时，会先看到这段要求。' },
+  footer: { column: 'footer_text', label: '页脚模板', max: 500,
+    usage: '/setfooter 发布时自动加在底部的文字（可多行）',
+    example: '/setfooter\n标签：#工具\n频道：@yourchannel\n投稿：@your_submit_bot',
+    effect: '审核发布时自动加在投稿底部；投稿人已经带了相同内容时不重复添加。' },
+};
+function splitTenantSelector(tenants, argText) {
+  const text = String(argText || '').trim();
+  const m = /^(@[A-Za-z0-9_]{3,}|t\d+|#\d+)(?:\s+|$)/.exec(text);
+  if (!m) return { tenant: null, content: text };
+  const key = m[1].toLowerCase();
+  const tenant = tenants.find(t =>
+    (key.startsWith('@') && t.username && '@' + t.username.toLowerCase() === key) ||
+    ((key.startsWith('t') || key.startsWith('#')) && t.id === Number(key.slice(1))));
+  return tenant ? { tenant, content: text.slice(m[0].length).trim() }
+    : { tenant: null, content: text };
+}
+async function handleTemplateCommand(env, chatId, userId, kind, argText, clear = false) {
+  const spec = TEMPLATE_KINDS[kind];
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return sendNoChannel(env, chatId);
+  const picked = splitTenantSelector(tenants, argText);
+  const tenant = picked.tenant || (tenants.length === 1 ? tenants[0] : null);
+  if (!tenant) {
+    if (!clear && !String(argText || '').trim()) {
+      const lines = tenants.map(t => {
+        const value = cleanTemplate(t[spec.column], spec.max) ||
+          (kind === 'footer' ? tenantFooter(env, t) : '');
+        return `「${tenantLabel(t)}」${t.username ? ' @' + t.username : ' t' + t.id}\n${value || '（未设置）'}`;
+      });
+      return send(env, chatId, `${spec.label}：\n\n${lines.join('\n\n')}\n\n设置：${spec.usage}\n多个频道时在内容前加 @频道用户名。`);
+    }
+    return send(env, chatId,
+      `你管理多个频道，先指定频道：\n${tenants.map(t => `「${tenantLabel(t)}」${t.username ? '@' + t.username : 't' + t.id}`).join('\n')}\n\n例如：${spec.usage.split(' ')[0]} ${tenants[0].username ? '@' + tenants[0].username : 't' + tenants[0].id} 内容`);
+  }
+  if (clear) {
+    if (picked.content) return send(env, chatId, `用法：/clear${kind}${tenants.length > 1 ? ' @频道用户名' : ''}`);
+    await env.DB.prepare(`UPDATE tenants SET ${spec.column}=NULL,updated_at=? WHERE id=?`)
+      .bind(now(), tenant.id).run();
+    const fallback = kind === 'footer' && isLegacy(env, tenant) && tenantFooter(env, tenant)
+      ? '\n主频道仍会使用系统默认页脚。' : '';
+    return send(env, chatId, `「${tenantLabel(tenant)}」的${spec.label}已清除。${fallback}`);
+  }
+  const content = cleanTemplate(picked.content, spec.max + 1);
+  if (!content) {
+    const value = cleanTemplate(tenant[spec.column], spec.max) ||
+      (kind === 'footer' ? tenantFooter(env, tenant) : '');
+    return send(env, chatId,
+      `「${tenantLabel(tenant)}」当前${spec.label}：\n${value || '（未设置）'}\n\n设置方法：\n${spec.example}\n\n清除：/clear${kind}`);
+  }
+  if (content.length > spec.max)
+    return send(env, chatId, `${spec.label}太长了，控制在 ${spec.max} 字内。`);
+  await env.DB.prepare(`UPDATE tenants SET ${spec.column}=?,updated_at=? WHERE id=?`)
+    .bind(content, now(), tenant.id).run();
+  return send(env, chatId,
+    `「${tenantLabel(tenant)}」${spec.label}已保存：\n\n${content}\n\n${spec.effect}`);
+}
 async function sendStats(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
   if (!tenants.length) return sendNoChannel(env, chatId);
@@ -460,7 +532,7 @@ async function handleCallback(env, cq) {
       return tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'这个频道还没接入',show_alert:true});
     await setUserTarget(env, cq.from.id, tenant.id);
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'投稿到 '+tenantLabel(tenant)});
-    return send(env, cq.from.id, `好，接下来你的投稿发到「${tenantLabel(tenant)}」，由该频道管理员审核。直接发内容就行。`);
+    return send(env, cq.from.id, `好，接下来你的投稿发到「${tenantLabel(tenant)}」，由该频道管理员审核。直接发内容就行。${guideBlock(env, tenant)}`);
   }
   if (cq.data === 'howto') {
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
@@ -505,6 +577,7 @@ function tenantWelcome(env, tenant) {
     `把这个链接放进频道简介或置顶，读者点进来发内容，就会到你这里审核。\n\n` +
     `你现在直接发内容，就是测试投到自己频道。想投主频道，发 /start 切换。\n` +
     `审核：有新投稿我会把审核卡发到这个私聊，点按钮发布或拒绝。也可以随时发 /review 看待审，/history 看记录，/stats 看统计。\n` +
+    `自定义：/setguide 设置投稿格式提醒，投稿人进来先看到；/setfooter 设置发布时自动加的底部模板。发 /guide 或 /footer 查看当前内容。\n` +
     `注意：bot 必须是频道管理员并有发帖权限，被移出或降权后投稿会暂停。`;
 }
 async function sendTenantWelcome(env, userId, tenant) {
@@ -539,9 +612,11 @@ async function sendMyChannels(env, chatId, userId) {
       "SELECT COUNT(*) c FROM submissions WHERE tenant_id=? AND status IN ('pending','failed')")
       .bind(t.id).first();
     lines.push('', `「${tenantLabel(t)}」${t.username ? ' @' + t.username : ''} · 待审 ${pending?.c || 0}`,
-      `投稿链接：${submitLink(env, t)}`);
+      `投稿链接：${submitLink(env, t)}`,
+      `投稿说明：${tenantGuide(t) ? '已设置（/guide 查看）' : '未设置（/setguide 设置）'} · 页脚：${tenantFooter(env, t) ? '已设置（/footer 查看）' : '未设置（/setfooter 设置）'}`);
   }
-  lines.push('', '/review 审核待审 · /history 记录 · /stats 统计');
+  lines.push('', '/review 审核待审 · /history 记录 · /stats 统计',
+    '/setguide 投稿格式提醒 · /setfooter 发布页脚模板');
   return tg(env, 'sendMessage', { chat_id: chatId, text: lines.join('\n'),
     link_preview_options: NO_PREVIEW,
     reply_markup: { inline_keyboard: tenants.map(t =>
@@ -597,9 +672,11 @@ async function handleMessage(env, msg, base) {
         return send(env, chatId, '这个频道还没接入投稿，或者 bot 已被移出频道。');
       await setUserTarget(env, userId, tenant.id);
       if (isLegacy(env, tenant)) return send(env, chatId,
-        '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。\n/my 查我的投稿状态，/withdraw 编号 撤回。');
+        '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。' +
+        guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。');
       return send(env, chatId,
-        `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。\n/my 查状态，/withdraw 编号 撤回。`);
+        `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。` +
+        guideBlock(env, tenant) + '\n/my 查状态，/withdraw 编号 撤回。');
     }
     const tenant = await targetTenant(env, userId);
     const legacy = await legacyTenant(env);
@@ -617,11 +694,18 @@ async function handleMessage(env, msg, base) {
       ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。想换目标点下面。`
       : '直接发内容，默认投到主频道：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。选中了会在频道公开体检，只拆正经工具。';
     return tg(env, 'sendMessage', { chat_id: chatId,
-      text: where + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
+      text: where + guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
       link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
   }
   if (cmd === '/mychannels' || cmd === '/mychannel') return sendMyChannels(env, chatId, userId);
   if (cmd === '/connect') return connectChannel(env, chatId, userId, text.split(/\s+/)[1]);
+  const templateCmd = /^\/(setguide|guide|clearguide|setfooter|footer|clearfooter)(?:@[A-Za-z0-9_]+)?(?:\s+|$)/.exec(text);
+  if (templateCmd) {
+    const name = templateCmd[1];
+    const kind = name.includes('guide') ? 'guide' : 'footer';
+    return handleTemplateCommand(env, chatId, userId, kind,
+      text.slice(templateCmd[0].length), name.startsWith('clear'));
+  }
   if (cmd === '/my') {
     const { results } = await env.DB.prepare(
       `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? ORDER BY s.id DESC LIMIT 10`)
@@ -652,7 +736,7 @@ async function handleMessage(env, msg, base) {
     await env.DB.prepare("UPDATE submissions SET status='withdrawn',scheduled_at=NULL,reviewed_at=? WHERE id=?").bind(now(),id).run();
     return send(env,chatId,`编号 #${id} 已撤回。`); }
   if (cmd.startsWith('/')) return send(env, chatId,
-    '可用命令：/start 投稿说明，/my 查投稿状态，/withdraw 编号 撤回投稿，/mychannels 我的频道投稿链接，/connect @频道 接入频道，/review 审核待审，/history 记录，/stats 统计。');
+    '可用命令：/start 投稿说明，/my 查投稿状态，/withdraw 编号 撤回投稿，/mychannels 我的频道投稿链接，/connect @频道 接入频道，/review 审核待审，/history 记录，/stats 统计，/setguide 投稿格式提醒，/setfooter 发布页脚模板。');
   const tenant = await targetTenant(env, userId);
   if (!tenant || !tenant.active) {
     const legacy = await legacyTenant(env);
@@ -1028,7 +1112,11 @@ export default {
         { command: 'connect', description: '接入我的频道（/connect @频道）' },
         { command: 'review', description: '审核我频道的待审投稿' },
         { command: 'history', description: '我频道的审核记录' },
-        { command: 'stats', description: '我频道的投稿统计' }
+        { command: 'stats', description: '我频道的投稿统计' },
+        { command: 'guide', description: '查看/设置投稿格式提醒（频道主）' },
+        { command: 'setguide', description: '设置投稿格式提醒（频道主）' },
+        { command: 'footer', description: '查看/设置发布页脚（频道主）' },
+        { command: 'setfooter', description: '设置发布页脚模板（频道主）' }
       ];
       const commands = await tg(env, 'setMyCommands', { commands: publicCommands });
       for (const oid of owners(env))

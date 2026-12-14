@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS tenants (
   id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL UNIQUE,
-  username TEXT, title TEXT, added_by INTEGER,
+  username TEXT, title TEXT, added_by INTEGER, submit_guide TEXT, footer_text TEXT,
   active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username IS NOT NULL;
