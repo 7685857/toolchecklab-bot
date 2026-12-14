@@ -1,57 +1,59 @@
-# Telegram 频道投稿审核 bot
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-给 Telegram 频道用的投稿 bot。读者私聊投稿，管理员在 Mini App 里审核，批准后发到频道，投稿人收到结果通知。
+# Telegram Channel Submission & Review Bot
 
-我自己在用，跑在工具体检站 @toolchecklab，投稿入口 @toolchecklab_bot。代码就是线上跑的这份，只把我的频道、管理员 ID 和数据库 ID 换成了占位。
+A submission bot for Telegram channels. Readers submit posts in a private chat, admins review them in a Mini App, approved posts go to the channel, and submitters get notified of the result.
 
-**不用服务器。** Cloudflare Workers + D1，纯 JS，无构建步骤，免费额度够小频道用。不用 Docker，不用自己配 HTTPS。
+I use it myself for 工具体检站 @toolchecklab, with submissions via @toolchecklab_bot. This is the same code running in production, with my channel, admin IDs and database ID replaced by placeholders.
 
-## 功能
+**No server needed.** Cloudflare Workers + D1, plain JS, no build step. The free tier is enough for a small channel. No Docker, no HTTPS setup of your own.
 
-- 私聊投稿，文字/图片/视频/文件/动图都收，媒体组多图合并一条，媒体存 file_id 不转存
-- 多频道：CHANNELS 配置多个频道，投稿时选目标频道，审核页可按频道筛选
-- 署名还是匿名投稿人自己选，处理前能改选
-- Mini App 审核页：待审、排期、已处理、黑名单、统计五个页签，深色浅色跟随 Telegram 主题
-- 新投稿通知管理员，可选 REVIEW_GROUP_ID 同步通知审核群
-- 投稿人可撤回待审/排期投稿（按钮或 /withdraw 编号）
-- 黑名单界面：按 ID 拉黑/移出，待审卡片一键拉黑投稿人
-- 频道页脚模板 FOOTER_TEXT，发布时自动附在正文末尾
-- /my 查自己的投稿状态（最近 10 条，含排期时间和拒绝原因）
-- 拒绝时选理由（不相关/广告推广/信息不全/已有同类/其他，可加补充说明），理由回给投稿人
-- 帖子链接按钮：审核时给每条帖填按钮文字+链接（如打开工具），另可配 BUTTON_TEXT/BUTTON_URL 给每帖加默认投稿按钮；媒体组靠编辑首图说明挂按钮
-- 标签字段：投稿正文里的 #标签 自动记下，审核时可改，发布自动附在正文，统计页看常用标签
-- 发布前能改稿，原文保留
-- 立即发布、定时发布、拒绝，已排期的能取消
-- 发布失败私聊通知管理员，已处理里能重试；429 按 retry_after 自动退避
-- 限频 3 条/小时、10 条/天，7 天内重复投稿拦截，有封禁表
-- 订阅数快照和通过率统计
-- 管理员命令 /pin、/pingroup：bot 带格式发置顶并置顶（置顶文案在 src/index.js 里改成你自己的）
+## Features
 
-没做的：阅读量 Bot API 拿不到，只有订阅数。
+- Private-chat submissions: text, photos, videos, files and GIFs; multi-photo albums are merged into one submission; media is stored by `file_id`, never re-hosted
+- Multiple channels: list them in `CHANNELS`, submitters pick the target channel, and the review page can filter by channel
+- Submitters choose signed or anonymous posting, and can change their mind before the post is processed
+- Mini App review page with five tabs — pending, scheduled, processed, blacklist, stats — following Telegram's light/dark theme
+- New submissions notify admins, optionally also a review group via `REVIEW_GROUP_ID`
+- Submitters can withdraw a pending or scheduled submission (button, or `/withdraw <id>`)
+- Blacklist UI: block/unblock by user ID, or block a submitter in one tap from a pending card
+- Channel footer template `FOOTER_TEXT`, appended to every published post
+- `/my` shows your own submissions (latest 10, including scheduled time and rejection reason)
+- Rejections carry a reason (off-topic / advertising / incomplete / duplicate / other, plus an optional note) sent back to the submitter
+- Link buttons on posts: set button text + URL per post during review (e.g. "Open tool"), or set `BUTTON_TEXT`/`BUTTON_URL` for a default button on every post (e.g. a submission entry); albums get the button by editing the first photo's caption
+- Tags: `#tags` in a submission are captured automatically, editable during review, appended on publish, and shown as top tags in stats
+- Edit before publishing; the original text is kept
+- Publish now, schedule, or reject; scheduled posts can be cancelled
+- Publish failures notify admins by DM and can be retried from the processed tab; HTTP 429 backs off using `retry_after`
+- Rate limits: 3 submissions/hour, 10/day; duplicates within 7 days are blocked; ban list included
+- Subscriber-count snapshots and approval-rate stats
+- Admin commands `/pin` and `/pingroup`: the bot posts a formatted pinned message and pins it (edit the pinned text in `src/index.js` to your own)
 
-## 部署
+Not included: view counts. The Bot API does not expose them, so only subscriber counts are tracked.
 
-1. BotFather 建 bot，token 只填到 secret，不要写进代码。
-2. `wrangler d1 create toolchecklab-bot`，把 database_id 填进 wrangler.toml（参考 wrangler.toml.example）。
+## Deploy
+
+1. Create a bot with BotFather. Put the token in a secret only, never in code.
+2. `wrangler d1 create toolchecklab-bot`, then put the `database_id` into `wrangler.toml` (see `wrangler.toml.example`).
 3. `wrangler d1 execute toolchecklab-bot --remote --file=schema.sql`
-4. wrangler.toml 里改 CHANNEL_ID/CHANNELS 为你的频道（多个逗号分隔），OWNER_IDS 填你的 Telegram 数字 ID（多个用逗号分隔），PUBLIC_BASE_URL 填 Worker 的公开地址。REVIEW_GROUP_ID 可选填审核群 ID，FOOTER_TEXT 可选填频道页脚，BUTTON_TEXT/BUTTON_URL 可选填每帖默认按钮（如投稿入口）。
-5. `wrangler secret put BOT_TOKEN`，`wrangler secret put WEBHOOK_SECRET`（自己拟一串随机的）。
+4. In `wrangler.toml`, set `CHANNEL_ID`/`CHANNELS` to your channel(s) (comma-separated), `OWNER_IDS` to your Telegram numeric ID(s) (comma-separated), and `PUBLIC_BASE_URL` to the Worker's public URL. Optionally set `REVIEW_GROUP_ID` (review group), `FOOTER_TEXT` (channel footer) and `BUTTON_TEXT`/`BUTTON_URL` (default button on every post, e.g. a submission entry).
+5. `wrangler secret put BOT_TOKEN` and `wrangler secret put WEBHOOK_SECRET` (make up a random string).
 6. `wrangler deploy`
-7. 设 webhook（本机执行，token 不要发到任何聊天里）：
+7. Set the webhook (run locally; never send your token to any chat):
    `curl "https://api.telegram.org/bot<TOKEN>/setWebhook" -d url=<PUBLIC_BASE_URL>/webhook -d secret_token=<WEBHOOK_SECRET>`
-8. BotFather 里给 bot 设 Menu Button，URL 填 `<PUBLIC_BASE_URL>/admin`。
-9. 把 bot 加进频道做管理员，给发帖权限。讨论组置顶还要把 bot 加进讨论组给置顶权限。
+8. In BotFather, set the bot's Menu Button URL to `<PUBLIC_BASE_URL>/admin`.
+9. Add the bot to your channel as an admin with post permission. For the discussion-group pin, also add it to the discussion group with pin permission.
 
-国内打开 Mini App 建议绑自己的域名，workers.dev 不稳。绑域名在 Cloudflare 后台给 Worker 加自定义域名就行。
+If your users open the Mini App from mainland China, bind your own domain — `workers.dev` is unreliable there. Add a custom domain to the Worker in the Cloudflare dashboard.
 
-## 本地检查
+## Local check
 
 `node --check src/index.js`
 
-## 说明
+## Notes
 
-审核页的 initData 在服务端校验 HMAC 和过期时间，不信前端传的用户信息。webhook 带 secret_token 校验。
+The review page's `initData` is verified server-side (HMAC and expiry); user info from the frontend is never trusted. The webhook checks `secret_token`.
 
-## 协议
+## License
 
-MIT，见 LICENSE。
+MIT, see LICENSE.
