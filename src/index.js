@@ -1,4 +1,4 @@
-// 投稿 bot MVP — Cloudflare Workers + D1, no build step.
+// Telegram channel submission bot (multi-tenant) — Cloudflare Workers + D1, no build step.
 // Secrets: BOT_TOKEN, WEBHOOK_SECRET. Vars: CHANNEL_ID, OWNER_IDS (comma separated).
 const enc = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
@@ -37,6 +37,79 @@ const channels = env => {
   const list = String(env.CHANNELS || '').split(',').map(x => x.trim()).filter(Boolean);
   return list.length ? list : [env.CHANNEL_ID || '@yourchannel'];
 };
+// Multi-tenant: anyone can add this bot as a channel admin and use it for
+// their own channel. Each channel is a tenant; submissions, bans, review
+// rights and stats are scoped per tenant. Your home channel (CHANNEL_ID)
+// is tenant 1 and keeps its original behaviour.
+const botUsername = env => env.BOT_USERNAME || 'your_submit_bot';
+const submitLink = (env, tenant) => `https://t.me/${botUsername(env)}?start=t${tenant.id}`;
+const tenantLabel = t => t ? (t.title || (t.username ? '@' + t.username : t.chat_id)) : '';
+
+let schemaReady = null;
+function ensureSchema(env) {
+  if (!schemaReady) schemaReady = (async () => {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS tenants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL UNIQUE,
+      username TEXT, title TEXT, added_by INTEGER,
+      active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER)`)
+      .run();
+    await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username IS NOT NULL').run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_prefs (
+      user_id INTEGER PRIMARY KEY, tenant_id INTEGER, updated_at INTEGER NOT NULL)`).run();
+    try { await env.DB.prepare('ALTER TABLE submissions ADD COLUMN tenant_id INTEGER').run(); } catch {}
+    const cols = await env.DB.prepare('PRAGMA table_info(banned_users)').all();
+    if (!(cols.results || []).some(c => c.name === 'tenant_id')) {
+      await env.DB.prepare(`CREATE TABLE IF NOT EXISTS banned_users_new (
+        tenant_id INTEGER NOT NULL DEFAULT 1, user_id INTEGER NOT NULL, banned_at INTEGER NOT NULL,
+        PRIMARY KEY (tenant_id, user_id))`).run();
+      await env.DB.prepare('INSERT OR IGNORE INTO banned_users_new(tenant_id,user_id,banned_at) SELECT 1,user_id,banned_at FROM banned_users').run();
+      await env.DB.prepare('DROP TABLE banned_users').run();
+      await env.DB.prepare('ALTER TABLE banned_users_new RENAME TO banned_users').run();
+    }
+    const home = env.CHANNEL_ID || '@yourchannel';
+    await env.DB.prepare(
+      'INSERT OR IGNORE INTO tenants(chat_id,username,title,active,created_at) VALUES(?,?,?,?,?)')
+      .bind(home, home.replace(/^@/, ''), 'Home channel', 1, now()).run();
+    await env.DB.prepare(
+      `UPDATE submissions SET tenant_id=(SELECT id FROM tenants WHERE chat_id=? OR username=?)
+       WHERE tenant_id IS NULL`).bind(home, home.replace(/^@/, '')).run();
+  })().catch(e => { schemaReady = null; throw e; });
+  return schemaReady;
+}
+async function getTenant(env, id) {
+  if (!id) return null;
+  return env.DB.prepare('SELECT * FROM tenants WHERE id=?').bind(id).first();
+}
+async function legacyTenant(env) {
+  const home = env.CHANNEL_ID || '@yourchannel';
+  return env.DB.prepare('SELECT * FROM tenants WHERE chat_id=? OR username=? ORDER BY id ASC LIMIT 1')
+    .bind(home, home.replace(/^@/, '')).first();
+}
+const isLegacy = (env, tenant) => !!tenant &&
+  (tenant.chat_id === (env.CHANNEL_ID || '@yourchannel') ||
+   tenant.username === (env.CHANNEL_ID || '@yourchannel').replace(/^@/, ''));
+async function tenantAdminIds(env, tenant) {
+  const ids = new Set(isLegacy(env, tenant) ? owners(env) : []);
+  const j = await tg(env, 'getChatAdministrators', { chat_id: tenant.chat_id });
+  if (j.ok) for (const m of j.result || [])
+    if (m.user && !m.user.is_bot) ids.add(m.user.id);
+  return [...ids].slice(0, 10);
+}
+async function isTenantAdmin(env, tenant, userId) {
+  if (!tenant) return false;
+  if (isLegacy(env, tenant) && owners(env).includes(userId)) return true;
+  const j = await tg(env, 'getChatMember', { chat_id: tenant.chat_id, user_id: userId });
+  return !!j.ok && ['creator', 'administrator'].includes(j.result?.status);
+}
+async function userTenants(env, userId) {
+  const { results } = await env.DB.prepare(
+    'SELECT * FROM tenants WHERE active=1 ORDER BY id ASC LIMIT 50').all();
+  const checks = await Promise.all(results.map(async t =>
+    (t.added_by === userId || await isTenantAdmin(env, t, userId)) ? t : null));
+  return checks.filter(Boolean);
+}
+const SUB_COLS = `s.*, t.title AS tenant_title, t.username AS tenant_username, t.chat_id AS tenant_chat_id`;
+const SUB_JOIN = `FROM submissions s LEFT JOIN tenants t ON t.id=s.tenant_id`;
 
 async function tg(env, method, body) {
   const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -46,7 +119,8 @@ async function tg(env, method, body) {
   if (!j.ok) console.log('tg error', method, j.error_code, j.description);
   return j;
 }
-const send = (env, chat_id, text) => tg(env, 'sendMessage', { chat_id, text, disable_web_page_preview: false });
+const NO_PREVIEW = { is_disabled: true };
+const send = (env, chat_id, text) => tg(env, 'sendMessage', { chat_id, text, link_preview_options: NO_PREVIEW });
 
 const REJECT_REASONS=['不相关','广告推广','信息不全','已有同类','其他'];
 function normalizeTags(raw){
@@ -67,40 +141,47 @@ function validButtonUrl(u){
   u=String(u||'').trim();
   return /^https?:\/\/[^\s]+$/i.test(u) && u.length<=512 ? u : null;
 }
-function postButtons(env,sub){
+function postButtons(env,sub,tenant){
   const rows=[];
   const url=validButtonUrl(sub.button_url), text=String(sub.button_text||'').trim().slice(0,64);
   if(url) rows.push([{text:text||'打开链接',url}]);
-  const dUrl=validButtonUrl(env.BUTTON_URL), dText=String(env.BUTTON_TEXT||'').trim().slice(0,64);
-  if(dUrl && dUrl!==url) rows.push([{text:dText||'投稿',url:dUrl}]);
+  if(tenant && !isLegacy(env,tenant)){
+    rows.push([{text:'投稿',url:submitLink(env,tenant)}]);
+  } else {
+    const dUrl=validButtonUrl(env.BUTTON_URL), dText=String(env.BUTTON_TEXT||'').trim().slice(0,64);
+    if(dUrl && dUrl!==url) rows.push([{text:dText||'投稿',url:dUrl}]);
+  }
   return rows.length?{inline_keyboard:rows}:undefined;
 }
-function publishText(env,sub){
+function publishText(env,sub,tenant){
   let t=(sub.edited_text||sub.text||'').trim();
   const tags=normalizeTags(sub.tags);
   const missing=tags?tags.split(' ').filter(tag=>!t.includes(tag)):[];
   if(missing.length) t+=(t?'\n\n':'')+missing.join(' ');
   if(!sub.anonymous && sub.username) t+=`\n\n投稿：@${sub.username}`;
-  const footer=String(env.FOOTER_TEXT||'').trim();
-  if(footer) t+=(t?'\n\n':'')+footer;
+  if(!tenant || isLegacy(env,tenant)){
+    const footer=String(env.FOOTER_TEXT||'').trim();
+    if(footer) t+=(t?'\n\n':'')+footer;
+  }
   return t;
 }
 const mediaList=sub=>{try{const a=JSON.parse(sub.media_json||'[]');if(Array.isArray(a)&&a.length)return a}catch{} return sub.media_file_id?[{type:sub.media_type,file_id:sub.media_file_id}]:[]};
 async function publish(env, sub) {
-  const chat_id = sub.channel_id || channels(env)[0];
-  const caption = publishText(env,sub);
-  const reply_markup = postButtons(env,sub);
+  const tenant = sub.tenant_id ? await getTenant(env, sub.tenant_id) : await legacyTenant(env);
+  const chat_id = tenant?.chat_id || sub.channel_id || channels(env)[0];
+  const caption = publishText(env,sub,tenant);
+  const reply_markup = postButtons(env,sub,tenant);
   let j;
   const medias=mediaList(sub);
   if (medias.length>1) {
     const group=medias.slice(0,10).map((m,i)=>({type:m.type==='animation'?'document':m.type,media:m.file_id,...(i===0&&caption.length<=1024?{caption}:{})}));
     j=await tg(env,'sendMediaGroup',{chat_id,media:group});
-    if(j.ok&&caption.length>1024) await tg(env,'sendMessage',{chat_id,text:caption,reply_markup});
+    if(j.ok&&caption.length>1024) await tg(env,'sendMessage',{chat_id,text:caption,reply_markup,link_preview_options:NO_PREVIEW});
     else if(j.ok&&reply_markup){
       // sendMediaGroup has no reply_markup; attach buttons by editing first caption, fall back to a button message.
       const first=j.result[0];
       const e=await tg(env,'editMessageCaption',{chat_id,message_id:first.message_id,caption:caption||undefined,reply_markup});
-      if(!e.ok) await tg(env,'sendMessage',{chat_id,text:'链接：',reply_markup});
+      if(!e.ok) await tg(env,'sendMessage',{chat_id,text:'链接：',reply_markup,link_preview_options:NO_PREVIEW});
     }
     if(j.ok) j={ok:true,result:j.result[0]};
   } else if (sub.media_type && sub.media_file_id) {
@@ -110,15 +191,15 @@ async function publish(env, sub) {
       j = await tg(env, method, { chat_id, [key]: sub.media_file_id, caption: caption || undefined, reply_markup });
     } else {
       j = await tg(env, method, { chat_id, [key]: sub.media_file_id });
-      if (j.ok) await tg(env, 'sendMessage', { chat_id, text: caption, reply_markup });
+      if (j.ok) await tg(env, 'sendMessage', { chat_id, text: caption, reply_markup, link_preview_options: NO_PREVIEW });
     }
   } else {
-    j = await tg(env, 'sendMessage', { chat_id, text: caption, reply_markup });
+    j = await tg(env, 'sendMessage', { chat_id, text: caption, reply_markup, link_preview_options: NO_PREVIEW });
   }
   if (j.ok) {
     await env.DB.prepare("UPDATE submissions SET status='published', published_at=?, message_id=?, publish_error=NULL WHERE id=?")
       .bind(now(), j.result.message_id, sub.id).run();
-    await send(env, sub.user_id, `你的投稿已发布到 ${chat_id}。`);
+    await send(env, sub.user_id, `你的投稿已发布到 ${tenantLabel(tenant) || chat_id}。`);
     return { ok:true };
   }
   const err=j.description||('Telegram error '+(j.error_code||'unknown'));
@@ -129,56 +210,232 @@ async function publish(env, sub) {
   }
   await env.DB.prepare("UPDATE submissions SET status='failed', publish_error=?, retry_count=COALESCE(retry_count,0)+1, reviewed_at=? WHERE id=?")
     .bind(err, now(), sub.id).run();
-  for (const oid of owners(env)) await send(env, oid, `投稿 #${sub.id} 发布失败：${err}\n打开审核页「已处理」可重试。`);
+  const admins = tenant ? await tenantAdminIds(env, tenant) : owners(env);
+  for (const oid of admins) await send(env, oid, `投稿 #${sub.id} 发布失败：${err}\n发 /review 可重试。`);
   return { ok:false, error:err };
 }
 
-const PIN_HTML = `<b>频道</b>
-只做一件事：判断独立开发者的工具能不能收费。
-
-不搬资讯。每条说清谁会付钱、竞品卖多少钱、我们试了没有、结果怎么样。数据难看也发。
-
-固定栏目 <b>工具收费实测</b>，每周一期。已发两期：投稿 bot、个人小程序图片工具。
-
-想让自己的工具被体检，找 @your_bot 投稿：
-工具链接 + 卖给谁 + 现在收不收费
-
-选中公开拆，不收费。署名还是匿名，投稿时你自己选。`;
-
-async function sendPin(env) {
-  const channel = env.CHANNEL_ID || '@yourchannel';
-  const j = await tg(env, 'sendMessage', { chat_id: channel, text: PIN_HTML, parse_mode: 'HTML' });
-  if (!j.ok) return { ok: false, error: j.description || ('Telegram error ' + (j.error_code || 'unknown')) };
-  const messageId = j.result.message_id;
-  const p = await tg(env, 'pinChatMessage', { chat_id: channel, message_id: messageId, disable_notification: true });
-  if (!p.ok) return { ok: false, message_id: messageId, error: '已发送但置顶失败：' + (p.description || p.error_code || 'unknown') };
-  return { ok: true, message_id: messageId };
+// In-chat review: workers.dev is unreachable for the owner, so review
+// happens with inline buttons in the bot chat instead of the Mini App.
+function reviewButtons(sub) {
+  if (sub.status === 'failed')
+    return { inline_keyboard: [[
+      { text: '🔁 重试发布', callback_data: `pub:${sub.id}` },
+      { text: '❌ 拒绝', callback_data: `rej:${sub.id}` }]] };
+  return { inline_keyboard: [
+    [{ text: '✅ 直接发布', callback_data: `pub:${sub.id}` },
+     { text: '🕐 1小时后发', callback_data: `sch:${sub.id}` }],
+    [{ text: '❌ 拒绝', callback_data: `rej:${sub.id}` },
+     { text: '🚫 拉黑投稿人', callback_data: `ban:${sub.id}` }]] };
+}
+async function sendReviewCard(env, chatId, sub) {
+  const medias = mediaList(sub);
+  if (medias.length > 1) {
+    await tg(env, 'sendMediaGroup', { chat_id: chatId,
+      media: medias.slice(0, 10).map(m => ({ type: m.type === 'animation' ? 'document' : m.type, media: m.file_id })) });
+  } else if (medias.length === 1) {
+    const m = medias[0];
+    const method = { photo:'sendPhoto', video:'sendVideo', document:'sendDocument', animation:'sendAnimation' }[m.type] || 'sendDocument';
+    const key = { photo:'photo', video:'video', document:'document', animation:'animation' }[m.type] || 'document';
+    await tg(env, method, { chat_id: chatId, [key]: m.file_id });
+  }
+  const when = new Date(sub.created_at * 1000).toLocaleString('zh-CN',
+    { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const head = `投稿 #${sub.id} · ${sub.status === 'failed' ? '发布失败' : '待审'} · ${sub.tenant_title || (sub.tenant_username ? '@' + sub.tenant_username : sub.channel_id || '')}\n` +
+    `投稿人：${sub.username ? '@' + sub.username : sub.user_id} · ${sub.anonymous ? '匿名' : '署名'} · ${when}` +
+    (sub.tags ? `\n标签：${sub.tags}` : '') +
+    (sub.publish_error ? `\n失败原因：${sub.publish_error}` : '');
+  const body = (sub.edited_text || sub.text || '').trim();
+  const text = (head + '\n\n' + (body || '（无文字，见上方媒体）')).slice(0, 4000);
+  return tg(env, 'sendMessage', { chat_id: chatId, text, link_preview_options: NO_PREVIEW,
+    reply_markup: reviewButtons(sub) });
+}
+const NO_CHANNEL_MSG = '你还没有接入频道。\n把这个 bot 拉进你的频道、设为管理员（给发帖权限），再回来发 /mychannels，就能拿到投稿链接。\n已经拉了但没显示，发 /connect @你的频道用户名。';
+async function sendReviewList(env, chatId, userId) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const ids = tenants.map(t => t.id);
+  const { results } = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.status IN ('pending','failed') AND s.tenant_id IN (${ids.map(() => '?').join(',')})
+     ORDER BY s.id ASC LIMIT 10`).bind(...ids).all();
+  if (!results.length) return send(env, chatId, '没有待审投稿。');
+  await send(env, chatId, `待处理 ${results.length} 条，逐条点按钮：`);
+  for (const sub of results) await sendReviewCard(env, chatId, sub);
 }
 
-const GROUP_PIN_HTML = `<b>讨论组</b>
-这里聊工具能不能收费。
-
-想让自己的工具被体检，找 @your_bot 投稿：
-工具链接 + 卖给谁 + 现在收不收费
-
-选中了会在频道公开体检。
-只拆正经工具，灰产、刷量、代充不接。`;
-
-async function sendGroupPin(env) {
-  const channel = env.CHANNEL_ID || '@yourchannel';
-  const chat = await tg(env, 'getChat', { chat_id: channel });
-  if (!chat.ok) return { ok: false, error: '查频道失败：' + (chat.description || chat.error_code || 'unknown') };
-  const groupId = chat.result?.linked_chat_id;
-  if (!groupId) return { ok: false, error: '频道没有绑定讨论组（linked_chat_id 为空）' };
-  const j = await tg(env, 'sendMessage', { chat_id: groupId, text: GROUP_PIN_HTML, parse_mode: 'HTML' });
-  if (!j.ok) return { ok: false, group_id: groupId, error: j.description || ('Telegram error ' + (j.error_code || 'unknown')) };
-  const messageId = j.result.message_id;
-  const p = await tg(env, 'pinChatMessage', { chat_id: groupId, message_id: messageId, disable_notification: true });
-  if (!p.ok) return { ok: false, group_id: groupId, message_id: messageId, error: '已发送但置顶失败：' + (p.description || p.error_code || 'unknown') };
-  return { ok: true, group_id: groupId, message_id: messageId };
+// Chat equivalents of the Mini App records/stats tabs (Mini App unreachable).
+const STATUS_LABEL = { pending:'待审', approved:'已批准', scheduled:'已排期', published:'已发布',
+  rejected:'未选中', failed:'发布失败', cancelled:'已取消', withdrawn:'已撤回' };
+const fmtTime = t => t ? new Date(t * 1000).toLocaleString('zh-CN',
+  { timeZone:'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit' }) : '';
+function subRecordLine(r) {
+  const at = r.status === 'published' ? r.published_at
+    : r.status === 'scheduled' ? r.scheduled_at : (r.reviewed_at || r.created_at);
+  let line = `#${r.id} ${STATUS_LABEL[r.status] || r.status} · ${r.tenant_title || (r.tenant_username ? '@'+r.tenant_username : r.channel_id || '')} · ${fmtTime(at)}`;
+  line += `\n  投稿人：${r.username ? '@' + r.username : r.user_id} · ${r.anonymous ? '匿名' : '署名'}`;
+  if (r.tags) line += ` · ${r.tags}`;
+  if (r.status === 'scheduled' && r.scheduled_at) line += `\n  ${fmtTime(r.scheduled_at)} 发布`;
+  if (r.status === 'rejected' && r.reject_reason) line += `\n  原因：${r.reject_reason}`;
+  if (r.status === 'failed' && r.publish_error) line += `\n  失败：${r.publish_error}`;
+  const preview = String(r.edited_text || r.text || '').replace(/\s+/g, ' ').slice(0, 60);
+  if (preview) line += `\n  ${preview}`;
+  else if (r.media_type) line += `\n  （${{photo:'图片',video:'视频',document:'文件',animation:'动图'}[r.media_type] || '媒体'}投稿）`;
+  return line;
+}
+async function sendHistory(env, chatId, userId, arg) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const ids = tenants.map(t => t.id);
+  const limit = Math.min(20, Math.max(1, Number(arg) || 10));
+  const { results } = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN}
+     WHERE s.status IN ('published','rejected','scheduled','failed','cancelled','withdrawn','approved')
+       AND s.tenant_id IN (${ids.map(() => '?').join(',')})
+     ORDER BY COALESCE(s.published_at,s.reviewed_at,s.scheduled_at,s.created_at) DESC, s.id DESC LIMIT ?`)
+    .bind(...ids, limit).all();
+  if (!results.length) return send(env, chatId, '暂无审核记录。');
+  return send(env, chatId,
+    `审核记录（最近 ${results.length} 条，/history 20 看更多）：\n\n` + results.map(subRecordLine).join('\n\n'));
+}
+async function sendScheduled(env, chatId, userId) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const ids = tenants.map(t => t.id);
+  const { results } = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.status='scheduled' AND s.tenant_id IN (${ids.map(() => '?').join(',')})
+     ORDER BY s.scheduled_at ASC LIMIT 20`).bind(...ids).all();
+  if (!results.length) return send(env, chatId, '暂无排期投稿。');
+  return send(env, chatId, `排期中 ${results.length} 条：\n\n` + results.map(subRecordLine).join('\n\n'));
+}
+async function sendBanned(env, chatId, userId) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const ids = tenants.map(t => t.id);
+  const { results } = await env.DB.prepare(
+    `SELECT b.user_id,b.banned_at,t.title tenant_title,t.username tenant_username
+     FROM banned_users b LEFT JOIN tenants t ON t.id=b.tenant_id
+     WHERE b.tenant_id IN (${ids.map(() => '?').join(',')}) ORDER BY b.banned_at DESC LIMIT 50`)
+    .bind(...ids).all();
+  if (!results.length) return send(env, chatId, '黑名单为空。');
+  return send(env, chatId, `黑名单 ${results.length} 人：\n` +
+    results.map(r => `${r.user_id} · ${r.tenant_title || r.tenant_username || ''} · ${fmtTime(r.banned_at)}`).join('\n'));
+}
+async function sendStats(env, chatId, userId) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const ids = tenants.map(t => t.id), ph = ids.map(() => '?').join(',');
+  const row = await env.DB.prepare(`SELECT COUNT(*) total, COUNT(DISTINCT user_id) users,
+    SUM(status='pending') pending, SUM(status='published') published, SUM(status='rejected') rejected,
+    SUM(status='scheduled') scheduled, SUM(status='failed') failed,
+    SUM(status='cancelled') cancelled, SUM(status='withdrawn') withdrawn,
+    SUM(created_at>?) last24h, SUM(created_at>?) last7d FROM submissions WHERE tenant_id IN (${ph})`)
+    .bind(now() - 86400, now() - 7 * 86400, ...ids).first();
+  const banned = await env.DB.prepare(
+    `SELECT COUNT(*) c FROM banned_users WHERE tenant_id IN (${ph})`).bind(...ids).first();
+  const snapRows = [];
+  for (const t of tenants) {
+    const snap = await env.DB.prepare(
+      'SELECT count,taken_at FROM subscriber_snapshots WHERE channel_id=? ORDER BY taken_at DESC LIMIT 1')
+      .bind(t.chat_id).first();
+    const snap7 = await env.DB.prepare(
+      'SELECT count FROM subscriber_snapshots WHERE channel_id=? AND taken_at<=? ORDER BY taken_at DESC LIMIT 1')
+      .bind(t.chat_id, now() - 7 * 86400).first();
+    if (snap) snapRows.push({ t, snap, snap7 });
+  }
+  const { results: tagRows } = await env.DB.prepare(
+    `SELECT tags FROM submissions WHERE tags IS NOT NULL AND tags<>'' AND tenant_id IN (${ph}) ORDER BY id DESC LIMIT 500`)
+    .bind(...ids).all();
+  const tagCount = {};
+  for (const r of tagRows) for (const t of normalizeTags(r.tags).split(' ').filter(Boolean))
+    tagCount[t] = (tagCount[t] || 0) + 1;
+  const tags = Object.entries(tagCount).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const published = row.published || 0, rejected = row.rejected || 0, decided = published + rejected;
+  const lines = [
+    '统计',
+    `投稿总数：${row.total || 0}（投稿人 ${row.users || 0}）`,
+    `待审 ${row.pending || 0} · 已发布 ${published} · 未选中 ${rejected} · 排期 ${row.scheduled || 0} · 失败 ${row.failed || 0}`,
+    `已取消 ${row.cancelled || 0} · 已撤回 ${row.withdrawn || 0} · 黑名单 ${banned?.c || 0}`,
+    `通过率：${decided ? Math.round(published / decided * 100) + '%（发布/发布+拒绝）' : '暂无已决投稿'}`,
+    `近 24 小时投稿 ${row.last24h || 0} · 近 7 天 ${row.last7d || 0}`,
+  ];
+  for (const { t, snap, snap7 } of snapRows)
+    lines.push(`${tenantLabel(t)} 订阅：${snap.count}（${fmtTime(snap.taken_at)} 快照` +
+      (snap7 ? `，7 天前 ${snap7.count}，${snap.count - snap7.count >= 0 ? '+' : ''}${snap.count - snap7.count}` : '') + '）');
+  if (tags.length) lines.push('标签 Top：' + tags.map(([t, c]) => `${t}×${c}`).join(' '));
+  lines.push('', '/review 待审 · /history 记录 · /scheduled 排期 · /banned 黑名单');
+  return send(env, chatId, lines.join('\n'));
 }
 
 async function handleCallback(env, cq) {
+  const rm = /^(pub|sch|rej|ban):(\d+)$/.exec(cq.data || '');
+  const rjm = /^rj:(\d+):(\d+)$/.exec(cq.data || '');
+  if (rm || rjm) {
+    const id = Number((rm || rjm)[rm ? 2 : 1]);
+    const sub = await env.DB.prepare(`SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.id=?`).bind(id).first();
+    const tenant = sub ? await getTenant(env, sub.tenant_id) : null;
+    if (!sub || !(await isTenantAdmin(env, tenant, cq.from.id)))
+      return tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '仅该频道管理员可用', show_alert: true });
+    if (!sub || !['pending', 'failed'].includes(sub.status))
+      return tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '这条已处理', show_alert: true });
+    const editCard = note => cq.message && tg(env, 'editMessageText', {
+      chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+      text: ((cq.message.text || `投稿 #${id}`) + `\n\n—— ${note}`).slice(0, 4000),
+      link_preview_options: NO_PREVIEW });
+    if (rjm) {
+      const reason = REJECT_REASONS[Number(rjm[2])] || '其他';
+      await env.DB.prepare("UPDATE submissions SET status='rejected',reject_reason=?,reviewed_at=? WHERE id=?")
+        .bind(reason, now(), id).run();
+      await send(env, sub.user_id, `这次没选中，谢谢投稿。\n原因：${reason}\n可以补齐信息或换个工具再投，发 /my 可查记录。`);
+      await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '已拒绝' });
+      return editCard(`已拒绝（${reason}）`);
+    }
+    const action = rm[1];
+    if (action === 'rej') {
+      await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '选拒绝原因' });
+      if (cq.message) await tg(env, 'editMessageReplyMarkup', {
+        chat_id: cq.message.chat.id, message_id: cq.message.message_id,
+        reply_markup: { inline_keyboard: [
+          REJECT_REASONS.slice(0, 3).map((r, i) => ({ text: r, callback_data: `rj:${id}:${i}` })),
+          [...REJECT_REASONS.slice(3).map((r, i) => ({ text: r, callback_data: `rj:${id}:${i + 3}` })),
+           { text: '↩ 返回', callback_data: `back:${id}` }]] } });
+      return;
+    }
+    if (action === 'ban') {
+      if (await isTenantAdmin(env, tenant, sub.user_id))
+        return tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '不能拉黑管理员', show_alert: true });
+      await env.DB.prepare('INSERT OR IGNORE INTO banned_users(tenant_id,user_id,banned_at) VALUES(?,?,?)')
+        .bind(sub.tenant_id, sub.user_id, now()).run();
+      await env.DB.prepare("UPDATE submissions SET status='rejected',reviewed_at=? WHERE id=?").bind(now(), id).run();
+      await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '已拉黑并拒绝' });
+      return editCard('已拉黑投稿人并拒绝');
+    }
+    if (action === 'sch') {
+      if (sub.status !== 'pending')
+        return tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '这条不能排期', show_alert: true });
+      await env.DB.prepare("UPDATE submissions SET status='scheduled',scheduled_at=?,reviewed_at=? WHERE id=?")
+        .bind(now() + 3600, now(), id).run();
+      await send(env, sub.user_id, '投稿通过，已排期发布。');
+      await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '已排期，1小时后发' });
+      return editCard('已排期，1 小时后发布');
+    }
+    // pub
+    await env.DB.prepare("UPDATE submissions SET status='approved',reviewed_at=? WHERE id=?").bind(now(), id).run();
+    const r = await publish(env, sub);
+    await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id,
+      text: r.ok ? '已发布' : '发布失败：' + r.error, show_alert: !r.ok });
+    return editCard(r.ok ? `已发布到 ${tenantLabel(tenant)}` : `发布失败：${r.error}，发 /review 重试`);
+  }
+  const bm = /^back:(\d+)$/.exec(cq.data || '');
+  if (bm) {
+    const sub = await env.DB.prepare('SELECT * FROM submissions WHERE id=?').bind(Number(bm[1])).first();
+    const tenant = sub ? await getTenant(env, sub.tenant_id) : null;
+    if (!sub || !(await isTenantAdmin(env, tenant, cq.from.id)))
+      return tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: '仅该频道管理员可用', show_alert: true });
+    await tg(env, 'answerCallbackQuery', { callback_query_id: cq.id });
+    if (sub && cq.message) await tg(env, 'editMessageReplyMarkup', {
+      chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: reviewButtons(sub) });
+    return;
+  }
   const wm=/^withdraw:(\d+)$/.exec(cq.data||'');
   if(wm){const id=Number(wm[1]);const sub=await env.DB.prepare('SELECT * FROM submissions WHERE id=?').bind(id).first();
     if(!sub||sub.user_id!==cq.from.id||!['pending','scheduled'].includes(sub.status))
@@ -188,14 +445,19 @@ async function handleCallback(env, cq) {
     if(cq.message) await tg(env,'editMessageText',{chat_id:cq.message.chat.id,message_id:cq.message.message_id,text:`编号 #${id} 已撤回。`});
     return;}
 
-  const cm=/^chan:(\d+):(\d+)$/.exec(cq.data||'');
-  if (cm) {
-    const id=Number(cm[1]), ch=channels(env)[Number(cm[2])];
-    const sub=await env.DB.prepare('SELECT * FROM submissions WHERE id=?').bind(id).first();
-    if(!sub || sub.user_id!==cq.from.id || !ch || ['published','rejected','cancelled'].includes(sub.status))
-      return tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'这条已处理，不能改了',show_alert:true});
-    await env.DB.prepare('UPDATE submissions SET channel_id=? WHERE id=?').bind(ch,id).run();
-    return tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'目标频道：'+ch});
+  const tm=/^target:(\d+)$/.exec(cq.data||'');
+  if (tm) {
+    const tenant=await getTenant(env, Number(tm[1]));
+    if(!tenant || !tenant.active)
+      return tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'这个频道还没接入',show_alert:true});
+    await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
+      .bind(cq.from.id, tenant.id, now()).run();
+    await tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'投稿到 '+tenantLabel(tenant)});
+    return send(env, cq.from.id, `好，接下来你的投稿发到「${tenantLabel(tenant)}」，由该频道管理员审核。直接发内容就行。`);
+  }
+  if (cq.data === 'howto') {
+    await tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
+    return send(env, cq.from.id, '用在你自己的频道，三步：\n1. 把 @'+botUsername(env)+' 拉进你的频道，设为管理员，给发帖权限。\n2. 回这里发 /mychannels，拿到你频道的专属投稿链接。\n3. 把链接放进频道简介或置顶，读者点进来投稿，你在这里点按钮审核。\n已经拉了但 /mychannels 没显示，发 /connect @你的频道用户名。');
   }
   const m=/^(sign|anon):(\d+)$/.exec(cq.data||'');
   if(!m) return tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
@@ -210,6 +472,90 @@ async function handleCallback(env, cq) {
     reply_markup:{inline_keyboard:[[{text:(anonymous?'':'✓ ')+'署名发布',callback_data:`sign:${id}`},{text:(anonymous?'✓ ':'')+'匿名发布',callback_data:`anon:${id}`}]]}});
 }
 
+
+async function upsertTenant(env, chat, addedBy) {
+  const chatId = String(chat.id), username = chat.username || null, title = chat.title || null;
+  let t = await env.DB.prepare('SELECT * FROM tenants WHERE chat_id=?').bind(chatId).first();
+  if (!t && username)
+    t = await env.DB.prepare('SELECT * FROM tenants WHERE username=?').bind(username).first();
+  if (t) {
+    await env.DB.prepare(
+      'UPDATE tenants SET chat_id=?,username=?,title=?,added_by=COALESCE(added_by,?),active=1,updated_at=? WHERE id=?')
+      .bind(chatId, username, title, addedBy || null, now(), t.id).run();
+    return getTenant(env, t.id);
+  }
+  const r = await env.DB.prepare(
+    'INSERT INTO tenants(chat_id,username,title,added_by,active,created_at,updated_at) VALUES(?,?,?,?,1,?,?)')
+    .bind(chatId, username, title, addedBy || null, now(), now()).run();
+  return getTenant(env, r.meta.last_row_id);
+}
+function tenantWelcome(env, tenant) {
+  return `频道「${tenantLabel(tenant)}」已接入投稿。\n\n` +
+    `你的专属投稿链接：\n${submitLink(env, tenant)}\n` +
+    `把这个链接放进频道简介或置顶，读者点进来发内容，就会到你这里审核。\n\n` +
+    `审核：有新投稿我会把审核卡发到这个私聊，点按钮发布或拒绝。也可以随时发 /review 看待审，/history 看记录，/stats 看统计。\n` +
+    `注意：bot 必须是频道管理员并有发帖权限，被移出或降权后投稿会暂停。`;
+}
+async function handleMyChatMember(env, upd) {
+  const chat = upd.chat;
+  if (!chat || chat.type !== 'channel') return;
+  const status = upd.new_chat_member?.status;
+  if (status === 'administrator') {
+    const tenant = await upsertTenant(env, chat, upd.from?.id);
+    if (upd.from?.id && !upd.from.is_bot && tenant && !isLegacy(env, tenant))
+      await send(env, upd.from.id, tenantWelcome(env, tenant));
+    return;
+  }
+  if (['left', 'kicked', 'member', 'restricted'].includes(status)) {
+    await env.DB.prepare('UPDATE tenants SET active=0,updated_at=? WHERE chat_id=?')
+      .bind(now(), String(chat.id)).run();
+  }
+}
+async function sendMyChannels(env, chatId, userId) {
+  const tenants = await userTenants(env, userId);
+  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  const lines = ['你接入的频道：'];
+  for (const t of tenants) {
+    const pending = await env.DB.prepare(
+      "SELECT COUNT(*) c FROM submissions WHERE tenant_id=? AND status IN ('pending','failed')")
+      .bind(t.id).first();
+    lines.push('', `「${tenantLabel(t)}」${t.username ? ' @' + t.username : ''} · 待审 ${pending?.c || 0}`,
+      `投稿链接：${submitLink(env, t)}`);
+  }
+  lines.push('', '/review 审核待审 · /history 记录 · /stats 统计');
+  return send(env, chatId, lines.join('\n'));
+}
+async function connectChannel(env, chatId, userId, arg) {
+  const raw = String(arg || '').trim()
+    .replace(/^https?:\/\/t\.me\//i, '').replace(/\/$/, '');
+  if (!raw) return send(env, chatId, '用法：/connect @你的频道用户名\n先把这个 bot 拉进频道、设为管理员并给发帖权限，再发这条。');
+  const target = /^-?\d+$/.test(raw) ? raw : (raw.startsWith('@') ? raw : '@' + raw);
+  const chat = await tg(env, 'getChat', { chat_id: target });
+  if (!chat.ok) return send(env, chatId, '找不到这个频道，检查用户名。私有频道请把 bot 拉进频道设管理员后发 /mychannels。');
+  if (chat.result.type !== 'channel') return send(env, chatId, '这不是频道。目前只支持频道投稿。');
+  const me = await tg(env, 'getMe', {});
+  const botMember = me.ok && await tg(env, 'getChatMember',
+    { chat_id: chat.result.id, user_id: me.result.id });
+  if (!botMember?.ok || botMember.result.status !== 'administrator')
+    return send(env, chatId, 'bot 还不是这个频道的管理员。先把 @' + botUsername(env) + ' 拉进频道、设为管理员并给发帖权限，再发 /connect ' + target + '。');
+  if (botMember.result.can_post_messages === false)
+    return send(env, chatId, 'bot 在这个频道没有发帖权限，给它开 Post Messages 后再试。');
+  const member = await tg(env, 'getChatMember', { chat_id: chat.result.id, user_id: userId });
+  if (!member.ok || !['creator', 'administrator'].includes(member.result.status))
+    return send(env, chatId, '你不是这个频道的管理员，不能接入。');
+  const tenant = await upsertTenant(env, chat.result, userId);
+  return send(env, chatId, tenantWelcome(env, tenant));
+}
+async function targetTenant(env, userId) {
+  const pref = await env.DB.prepare('SELECT tenant_id FROM user_prefs WHERE user_id=?')
+    .bind(userId).first();
+  if (pref?.tenant_id) {
+    const t = await getTenant(env, pref.tenant_id);
+    if (t) return t;
+  }
+  return legacyTenant(env);
+}
+
 async function handleMessage(env, msg, base) {
   const chatId = msg.chat.id, userId = msg.from.id;
   const media = msg.photo ? { type:'photo', file_id: msg.photo[msg.photo.length-1].file_id }
@@ -220,17 +566,42 @@ async function handleMessage(env, msg, base) {
   if (msg.chat.type !== 'private') return;
   // Commands first: strip @botname suffix and arguments, never treat as submission.
   const cmd = (text.split(/\s+/)[0] || '').split('@')[0].toLowerCase();
-  if (cmd === '/start' || cmd === '/help') return send(env, chatId,
-    '这里是投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。\n/my 查我的投稿状态，/withdraw 编号 撤回。');
+  if (cmd === '/start' || cmd === '/help') {
+    const arg = (text.split(/\s+/)[1] || '').trim();
+    const tm = /^t(\d+)$/.exec(arg);
+    if (tm) {
+      const tenant = await getTenant(env, Number(tm[1]));
+      if (!tenant || !tenant.active)
+        return send(env, chatId, '这个频道还没接入投稿，或者 bot 已被移出频道。');
+      await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
+        .bind(userId, tenant.id, now()).run();
+      return send(env, chatId,
+        `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。\n/my 查状态，/withdraw 编号 撤回。`);
+    }
+    const tenant = await targetTenant(env, userId);
+    const legacy = await legacyTenant(env);
+    const rows = [];
+    if (legacy && tenant?.id !== legacy.id)
+      rows.push([{ text: '投稿到主频道', callback_data: `target:${legacy.id}` }]);
+    rows.push([{ text: '用在我自己的频道', callback_data: 'howto' }]);
+    const where = tenant && !isLegacy(env, tenant)
+      ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。`
+      : '直接发你要投稿的内容，文字、图片、视频、文件都可以，正文里带 #标签 会自动记下。投稿由频道管理员审核。';
+    return tg(env, 'sendMessage', { chat_id: chatId,
+      text: where + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n频道主想用这个 bot 收投稿：把 bot 拉进你的频道设管理员，再发 /mychannels 拿专属投稿链接。',
+      link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
+  }
+  if (cmd === '/mychannels' || cmd === '/mychannel') return sendMyChannels(env, chatId, userId);
+  if (cmd === '/connect') return connectChannel(env, chatId, userId, text.split(/\s+/)[1]);
   if (cmd === '/my') {
     const { results } = await env.DB.prepare(
-      'SELECT id,channel_id,status,tags,reject_reason,created_at,scheduled_at,published_at,text FROM submissions WHERE user_id=? ORDER BY id DESC LIMIT 10')
+      `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? ORDER BY s.id DESC LIMIT 10`)
       .bind(userId).all();
     if (!results.length) return send(env, chatId, '你还没投过稿。发工具链接 + 卖给谁 + 现在收不收费即可投稿。');
     const label={pending:'待审',approved:'已批准',scheduled:'已排期',published:'已发布',rejected:'未选中',failed:'发布失败',cancelled:'已取消',withdrawn:'已撤回'};
     const fmt=t=>t?new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
     const lines=results.map(r=>{
-      let line=`#${r.id} ${label[r.status]||r.status} · ${r.channel_id||''} · ${fmt(r.created_at)}`;
+      let line=`#${r.id} ${label[r.status]||r.status} · ${r.tenant_title||(r.tenant_username?'@'+r.tenant_username:r.channel_id||'')} · ${fmt(r.created_at)}`;
       if(r.status==='scheduled'&&r.scheduled_at) line+=`（${fmt(r.scheduled_at)} 发布）`;
       if(r.tags) line+=`\n  ${r.tags}`;
       if(r.status==='rejected'&&r.reject_reason) line+=`\n  原因：${r.reject_reason}`;
@@ -240,34 +611,34 @@ async function handleMessage(env, msg, base) {
     });
     return send(env, chatId, '我的投稿（最近 10 条）：\n\n'+lines.join('\n\n'));
   }
-  if (cmd === '/admin') {
-    if (!owners(env).includes(userId)) return send(env, chatId, '审核页仅管理员可用。');
-    const adminUrl = `${base || env.PUBLIC_BASE_URL || ''}/admin`;
-    return tg(env, 'sendMessage', { chat_id: chatId, text: '打开审核页处理待审投稿。',
-      reply_markup: { inline_keyboard: [[{ text: '打开审核页', web_app: { url: adminUrl } }]] } });
-  }
-  if (cmd === '/pin') {
-    if (!owners(env).includes(userId)) return send(env, chatId, '仅管理员可用。');
-    const r = await sendPin(env);
-    return send(env, chatId, r.ok ? `置顶已发送并置顶，message_id=${r.message_id}` : `置顶失败：${r.error}${r.message_id ? `（message_id=${r.message_id}）` : ''}`);
-  }
-  if (cmd === '/pingroup') {
-    if (!owners(env).includes(userId)) return send(env, chatId, '仅管理员可用。');
-    const r = await sendGroupPin(env);
-    return send(env, chatId, r.ok ? `讨论组置顶已发送并置顶，group_id=${r.group_id}，message_id=${r.message_id}` : `讨论组置顶失败：${r.error}${r.message_id ? `（message_id=${r.message_id}）` : ''}`);
-  }
+  if (cmd === '/admin' || cmd === '/review') return sendReviewList(env, chatId, userId);
+  if (cmd === '/history' || cmd === '/records' || cmd === '/log')
+    return sendHistory(env, chatId, userId, text.split(/\s+/)[1]);
+  if (cmd === '/stats' || cmd === '/stat') return sendStats(env, chatId, userId);
+  if (cmd === '/scheduled') return sendScheduled(env, chatId, userId);
+  if (cmd === '/banned') return sendBanned(env, chatId, userId);
   if (cmd === '/withdraw') { const id=Number(text.split(/\s+/)[1]); if(!id) return send(env,chatId,'用法：/withdraw 编号');
     const sub=await env.DB.prepare('SELECT * FROM submissions WHERE id=?').bind(id).first();
     if(!sub||sub.user_id!==userId||!['pending','scheduled'].includes(sub.status)) return send(env,chatId,'这条不能撤回。');
     await env.DB.prepare("UPDATE submissions SET status='withdrawn',scheduled_at=NULL,reviewed_at=? WHERE id=?").bind(now(),id).run();
     return send(env,chatId,`编号 #${id} 已撤回。`); }
-  if (cmd.startsWith('/')) return send(env, chatId, '可用命令：/start 投稿说明，/my 查投稿状态，/withdraw 编号 撤回投稿，/admin 审核（管理员）。');
-  if (!media && (!text || text.length < 10)) return send(env, chatId, '太短了。发工具链接 + 卖给谁 + 现在收不收费。也可以发图片/视频/文件并配说明。');
+  if (cmd.startsWith('/')) return send(env, chatId,
+    '可用命令：/start 投稿说明，/my 查投稿状态，/withdraw 编号 撤回投稿，/mychannels 我的频道投稿链接，/connect @频道 接入频道，/review 审核待审，/history 记录，/stats 统计。');
+  const tenant = await targetTenant(env, userId);
+  if (!tenant || !tenant.active) {
+    const legacy = await legacyTenant(env);
+    return tg(env, 'sendMessage', { chat_id: chatId,
+      text: '你上次投稿的频道已经断开接入，这条没有投出去。点下面改投主频道，或从目标频道的投稿链接重新进来。',
+      reply_markup: legacy ? { inline_keyboard: [[{ text: '投稿到主频道', callback_data: `target:${legacy.id}` }]] } : undefined });
+  }
+  if (!media && (!text || text.length < 10)) return send(env, chatId,
+    `太短了。发你要投到「${tenantLabel(tenant)}」的内容，文字、图片、视频、文件都可以。`);
   if (text.length > 3500) return send(env, chatId, '太长了，控制在 3500 字内。');
-  const banned = await env.DB.prepare('SELECT user_id FROM banned_users WHERE user_id=?').bind(userId).first();
+  const banned = await env.DB.prepare('SELECT user_id FROM banned_users WHERE tenant_id=? AND user_id=?')
+    .bind(tenant.id, userId).first();
   if (banned) return;
   if (media && msg.media_group_id) {
-    const exist=await env.DB.prepare("SELECT * FROM submissions WHERE user_id=? AND media_group_id=? AND status='pending'").bind(userId,msg.media_group_id).first();
+    const exist=await env.DB.prepare("SELECT * FROM submissions WHERE user_id=? AND tenant_id=? AND media_group_id=? AND status='pending'").bind(userId,tenant.id,msg.media_group_id).first();
     if(exist){const arr=mediaList(exist); if(arr.length<10){arr.push(media);
       await env.DB.prepare('UPDATE submissions SET media_json=?,text=CASE WHEN text=? THEN ? ELSE text END,tags=CASE WHEN tags IS NULL OR tags=? THEN ? ELSE tags END WHERE id=?').bind(JSON.stringify(arr),'',text,'',extractTags(text)||null,exist.id).run();}
       return;}
@@ -277,25 +648,25 @@ async function handleMessage(env, msg, base) {
   const day = await env.DB.prepare('SELECT COUNT(*) c FROM submissions WHERE user_id=? AND created_at>?').bind(userId, now() - 86400).first();
   if (hour.c >= 3 || day.c >= 10) return send(env, chatId, '投稿太频繁了，稍后再试。');
   const fp = await sha256Hex((media?media.file_id+'|':'') + text.toLowerCase().replace(/\s+/g, ' '));
-  const dup = await env.DB.prepare('SELECT id FROM submissions WHERE fingerprint=? AND created_at>?').bind(fp, now() - 7 * 86400).first();
+  const dup = await env.DB.prepare('SELECT id FROM submissions WHERE tenant_id=? AND fingerprint=? AND created_at>?').bind(tenant.id, fp, now() - 7 * 86400).first();
   if (dup) return send(env, chatId, '这条投过了，重复投稿已拦截。');
   const r = await env.DB.prepare(
-    'INSERT INTO submissions(channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
-    .bind(channels(env)[0], userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([media]):null, msg.media_group_id||null, fp, 'pending', now()).run();
-  const sid=r.meta.last_row_id, chs=channels(env);
+    'INSERT INTO submissions(tenant_id,channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(tenant.id, tenant.chat_id, userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([media]):null, msg.media_group_id||null, fp, 'pending', now()).run();
+  const sid=r.meta.last_row_id;
   const kb=[];
-  if (chs.length>1) kb.push(chs.map((c,i)=>({text:c,callback_data:`chan:${sid}:${i}`})));
   kb.push([{text:'署名发布',callback_data:`sign:${sid}`},{text:'匿名发布',callback_data:`anon:${sid}`}]);
   kb.push([{text:'撤回投稿',callback_data:`withdraw:${sid}`}]);
-  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。${chs.length>1?'先选目标频道，再选署名还是匿名。':'发布时署名还是匿名？'}`,
+  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}，投到「${tenantLabel(tenant)}」${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。发布时署名还是匿名？`,
     reply_markup:{inline_keyboard:kb}});
-  for (const oid of owners(env)) await send(env, oid, `新投稿 #${r.meta.last_row_id}，打开审核页处理。`);
-  if(env.REVIEW_GROUP_ID) await send(env, env.REVIEW_GROUP_ID, `新投稿 #${sid}${media?'（含媒体）':''}，目标 ${channels(env)[0]}，请打开审核页处理。`);
+  const fresh = await env.DB.prepare(`SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.id=?`).bind(sid).first();
+  if (fresh) for (const oid of await tenantAdminIds(env, tenant)) await sendReviewCard(env, oid, fresh);
+  if(env.REVIEW_GROUP_ID && isLegacy(env, tenant)) await send(env, env.REVIEW_GROUP_ID, `新投稿 #${sid}${media?'（含媒体）':''}，目标 ${tenantLabel(tenant)}，管理员私聊 bot 发 /review 审核。`);
 }
 
 const adminHtml = `<!doctype html><html lang=zh-CN><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>投稿审核</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<title>投稿审核</title>
 <style>
 :root{color-scheme:light dark;--bg:var(--tg-theme-bg-color,#fff);--text:var(--tg-theme-text-color,#111);
 --hint:var(--tg-theme-hint-color,#707579);--btn:var(--tg-theme-button-color,#2481cc);--btn-text:var(--tg-theme-button-text-color,#fff);
@@ -338,9 +709,15 @@ button:active{opacity:.75}button:disabled{opacity:.5}
 <nav class=tabs><button id=tab-pending class=active>待审</button><button id=tab-scheduled>排期</button><button id=tab-done>已处理</button><button id=tab-banned>黑名单</button><button id=tab-stats>统计</button></nav>
 <div id=list></div>
 <script>
-const tg=window.Telegram.WebApp;tg.ready();tg.expand();
+const hashParams=new URLSearchParams(location.hash.slice(1));
+const INIT_DATA=hashParams.get('tgWebAppData')||'';
+const sdk=document.createElement('script');sdk.src='https://telegram.org/js/telegram-web-app.js';
+sdk.onload=()=>{try{window.Telegram.WebApp.ready();window.Telegram.WebApp.expand()}catch(e){}};
+document.head.append(sdk);
 let tab='pending',channel='';
-async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:tg.initData,...body})});return r.json()}
+async function api(path,body){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),12000);
+ try{const r=await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:INIT_DATA,...body}),signal:ctl.signal});return await r.json()}
+ catch(e){return {ok:false,error:'network'}} finally{clearTimeout(timer)}}
 const fmt=t=>t?new Date(t*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
 const statusLabel={published:'已发布',rejected:'已拒绝',scheduled:'已排期',failed:'发布失败',cancelled:'已取消',withdrawn:'已撤回'};
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
@@ -352,7 +729,7 @@ function card(s){
  else meta.append(el('span',null,fmt(s.created_at)));
  d.append(meta);
  if(s.media_type){const box=el('div');box.style.margin='0 0 10px';box.append(el('div','times','媒体：'+s.media_type+' 加载中…'));d.append(box);
-  fetch('/api/media',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:tg.initData,id:s.id})})
+  fetch('/api/media',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({initData:INIT_DATA,id:s.id})})
    .then(r=>r.ok?r.blob():Promise.reject()).then(b=>{const u=URL.createObjectURL(b);box.innerHTML='';
      const m=document.createElement(s.media_type==='video'||s.media_type==='animation'?'video':'img');
      m.src=u;m.style.maxWidth='100%';m.style.borderRadius='12px';if(m.tagName==='VIDEO'){m.controls=true;m.muted=true}
@@ -367,7 +744,7 @@ function card(s){
   reasonSel.innerHTML='<option value="">拒绝理由（拒绝时选）</option>'+['不相关','广告推广','信息不全','已有同类','其他'].map(r=>'<option>'+r+'</option>').join('');
   d.append(reasonSel);
   reasonInp=document.createElement('input');reasonInp.className='field';reasonInp.placeholder='拒绝补充说明（可选，会发给投稿人）';reasonInp.maxLength=200;d.append(reasonInp)}
- else {d.append(el('div','body',(s.edited_text||s.text)+(s.media_count>1?'\n（媒体组 '+s.media_count+' 个）':'')));
+ else {d.append(el('div','body',(s.edited_text||s.text)+(s.media_count>1?'\\n（媒体组 '+s.media_count+' 个）':'')));
   if(s.tags)d.append(el('div','times',s.tags));
   if(s.button_url)d.append(el('div','times','按钮：'+(s.button_text||'打开链接')+' → '+s.button_url));
   if(s.status==='rejected'&&s.reject_reason)d.append(el('div','err','拒绝理由：'+s.reject_reason))}
@@ -421,7 +798,8 @@ async function load(){const list=document.getElementById('list'),c=document.getE
  if(j.channels&&j.channels.length>1){const sel=document.getElementById('channel');sel.style.display='block';
   if(sel.options.length!==j.channels.length+1){sel.innerHTML='<option value="">全部频道</option>'+j.channels.map(c=>'<option>'+c+'</option>').join('');sel.value=channel}
   sel.onchange=()=>{channel=sel.value;load()}}
- if(!j.ok){c.textContent='';list.innerHTML='<div class=empty>无权限或登录失效<br>请从 bot 里重新打开</div>';return}
+ if(!j.ok){c.textContent='';const box=el('div','empty',j.error==='network'?'网络连接失败，点下面重试':'无权限或登录失效，请从 bot 里重新打开');
+  const rb=el('button','primary','重新加载');rb.style.marginTop='14px';rb.onclick=load;box.append(document.createElement('br'),rb);list.append(box);return}
  if(tab==='stats'){c.textContent='频道与投稿数据';list.append(renderStats(j));return}
  if(tab==='banned'){c.textContent='黑名单 '+j.items.length+' 人';
   const box=el('div','card'),inp=document.createElement('input');inp.placeholder='输入用户数字 ID 拉黑';inp.inputMode='numeric';
@@ -441,7 +819,10 @@ load();
 </script></body></html>`;
 
 async function api(env, req) {
+  await ensureSchema(env);
   const body = await req.json().catch(() => ({}));
+  const legacy = await legacyTenant(env);
+  const legacyId = legacy?.id ?? 1;
   const user = await validateInitData(body.initData, env.BOT_TOKEN);
   if (!user || !owners(env).includes(user.id))
     return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
@@ -451,24 +832,24 @@ async function api(env, req) {
     const cols="id,channel_id,user_id,username,text,edited_text,tags,button_text,button_url,reject_reason,media_type,anonymous,status,created_at,reviewed_at,scheduled_at,published_at,message_id,publish_error,retry_count,CASE WHEN media_json IS NULL THEN 0 ELSE json_array_length(media_json) END media_count";
     if (body.tab === 'done') {
       const { results } = await env.DB.prepare(
-        `SELECT ${cols} FROM submissions WHERE status IN ('published','rejected','scheduled','failed','cancelled','withdrawn') ${ch?'AND channel_id=?':''}
+        `SELECT ${cols} FROM submissions WHERE tenant_id=${legacyId} AND status IN ('published','rejected','scheduled','failed','cancelled','withdrawn') ${ch?'AND channel_id=?':''}
          ORDER BY COALESCE(published_at,reviewed_at,scheduled_at,created_at) DESC, id DESC LIMIT 50`)
         .bind(...(ch?[ch]:[])).all();
       return Response.json({ ok: true, items: results, channels: channels(env) });
     }
     if (body.tab === 'scheduled') {
       const { results } = await env.DB.prepare(
-        `SELECT ${cols} FROM submissions WHERE status='scheduled' ${ch?'AND channel_id=?':''} ORDER BY scheduled_at ASC LIMIT 50`)
+        `SELECT ${cols} FROM submissions WHERE tenant_id=${legacyId} AND status='scheduled' ${ch?'AND channel_id=?':''} ORDER BY scheduled_at ASC LIMIT 50`)
         .bind(...(ch?[ch]:[])).all();
       return Response.json({ ok: true, items: results, channels: channels(env) });
     }
     const { results } = await env.DB.prepare(
-      `SELECT ${cols} FROM submissions WHERE status='pending' ${ch?'AND channel_id=?':''} ORDER BY id ASC LIMIT 50`)
+      `SELECT ${cols} FROM submissions WHERE tenant_id=${legacyId} AND status='pending' ${ch?'AND channel_id=?':''} ORDER BY id ASC LIMIT 50`)
       .bind(...(ch?[ch]:[])).all();
     return Response.json({ ok: true, items: results, channels: channels(env) });
   }
   if (path === '/api/media') {
-    const sub = await env.DB.prepare('SELECT media_type,media_file_id FROM submissions WHERE id=?').bind(body.id).first();
+    const sub = await env.DB.prepare('SELECT media_type,media_file_id FROM submissions WHERE id=? AND tenant_id=?').bind(body.id, legacyId).first();
     if (!sub?.media_file_id) return Response.json({ ok:false, error:'no media' }, { status:404 });
     const f = await tg(env, 'getFile', { file_id: sub.media_file_id });
     if (!f.ok) return Response.json({ ok:false, error:f.description||'getFile failed' }, { status:502 });
@@ -481,21 +862,21 @@ async function api(env, req) {
       const uid = Number(body.user_id);
       if (!uid) return Response.json({ ok:false, error:'ID 无效' });
       if (owners(env).includes(uid)) return Response.json({ ok:false, error:'不能拉黑管理员' });
-      if (body.action === 'add') await env.DB.prepare('INSERT OR IGNORE INTO banned_users(user_id,banned_at) VALUES(?,?)').bind(uid, now()).run();
-      else await env.DB.prepare('DELETE FROM banned_users WHERE user_id=?').bind(uid).run();
+      if (body.action === 'add') await env.DB.prepare('INSERT OR IGNORE INTO banned_users(tenant_id,user_id,banned_at) VALUES(?,?,?)').bind(legacyId, uid, now()).run();
+      else await env.DB.prepare('DELETE FROM banned_users WHERE tenant_id=? AND user_id=?').bind(legacyId, uid).run();
     }
-    const { results } = await env.DB.prepare('SELECT user_id,banned_at FROM banned_users ORDER BY banned_at DESC LIMIT 100').all();
+    const { results } = await env.DB.prepare('SELECT user_id,banned_at FROM banned_users WHERE tenant_id=? ORDER BY banned_at DESC LIMIT 100').bind(legacyId).all();
     return Response.json({ ok:true, items: results });
   }
   if (path === '/api/stats') {
     const row = await env.DB.prepare(`SELECT COUNT(*) total,
       SUM(status='pending') pending, SUM(status='published') published, SUM(status='rejected') rejected,
-      SUM(status='scheduled') scheduled, SUM(status='failed') failed FROM submissions`).first();
-    const snap = await env.DB.prepare('SELECT count FROM subscriber_snapshots ORDER BY taken_at DESC LIMIT 1').first();
+      SUM(status='scheduled') scheduled, SUM(status='failed') failed FROM submissions WHERE tenant_id=${legacyId}`).first();
+    const snap = await env.DB.prepare('SELECT count FROM subscriber_snapshots WHERE channel_id=? ORDER BY taken_at DESC LIMIT 1').bind(legacy?.chat_id || env.CHANNEL_ID).first();
     const { results: trend } = await env.DB.prepare(
       `SELECT date(taken_at,'unixepoch','+8 hours') day, MAX(count) count FROM subscriber_snapshots
-       WHERE taken_at>? GROUP BY day ORDER BY day ASC`).bind(now()-30*86400).all();
-    const { results: tagRows } = await env.DB.prepare("SELECT tags FROM submissions WHERE tags IS NOT NULL AND tags<>'' ORDER BY id DESC LIMIT 500").all();
+       WHERE channel_id=? AND taken_at>? GROUP BY day ORDER BY day ASC`).bind(legacy?.chat_id || env.CHANNEL_ID, now()-30*86400).all();
+    const { results: tagRows } = await env.DB.prepare(`SELECT tags FROM submissions WHERE tenant_id=${legacyId} AND tags IS NOT NULL AND tags<>'' ORDER BY id DESC LIMIT 500`).all();
     const tagCount={};
     for(const r of tagRows) for(const t of normalizeTags(r.tags).split(' ').filter(Boolean)) tagCount[t]=(tagCount[t]||0)+1;
     const tags=Object.entries(tagCount).map(([tag,count])=>({tag,count})).sort((a,b)=>b.count-a.count).slice(0,10);
@@ -505,7 +886,7 @@ async function api(env, req) {
       passRate: decided? row.published/decided : null, subscribers: snap? snap.count : null, trend, tags });
   }
   if (path === '/api/review') {
-    const sub = await env.DB.prepare('SELECT * FROM submissions WHERE id=?').bind(body.id).first();
+    const sub = await env.DB.prepare('SELECT * FROM submissions WHERE id=? AND tenant_id=?').bind(body.id, legacyId).first();
     if (!sub) return Response.json({ ok: false, error: 'not found' });
     if (body.action === 'cancel') {
       if (sub.status !== 'scheduled') return Response.json({ ok:false, error:'不在排期中' });
@@ -515,7 +896,7 @@ async function api(env, req) {
     }
     if (body.action === 'ban') {
       if (owners(env).includes(sub.user_id)) return Response.json({ ok:false, error:'不能拉黑管理员' });
-      await env.DB.prepare('INSERT OR IGNORE INTO banned_users(user_id,banned_at) VALUES(?,?)').bind(sub.user_id, now()).run();
+      await env.DB.prepare('INSERT OR IGNORE INTO banned_users(tenant_id,user_id,banned_at) VALUES(?,?,?)').bind(legacyId, sub.user_id, now()).run();
       if (sub.status === 'pending') await env.DB.prepare("UPDATE submissions SET status='rejected',reviewed_at=? WHERE id=?").bind(now(), sub.id).run();
       return Response.json({ ok:true });
     }
@@ -580,22 +961,38 @@ export default {
     const url = new URL(req.url);
     if (url.pathname === '/health') return new Response('ok');
     if (url.pathname === '/setup') {
+      await ensureSchema(env);
       const secret = url.searchParams.get('secret') || '';
       if (!env.WEBHOOK_SECRET || !timingSafeEqual(secret, env.WEBHOOK_SECRET))
         return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
       if (!env.BOT_TOKEN) return Response.json({ ok: false, error: 'BOT_TOKEN missing' }, { status: 500 });
       const base = url.origin;
-      const webhook = await tg(env, 'setWebhook', { url: `${base}/webhook`, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message','callback_query'] });
-      const menu = await tg(env, 'setChatMenuButton', { menu_button: { type: 'web_app', text: '审核', web_app: { url: `${base}/admin` } } });
-      const commands = await tg(env, 'setMyCommands', { commands: [
+      const webhook = await tg(env, 'setWebhook', { url: `${base}/webhook`, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message','callback_query','my_chat_member'] });
+      // Default menu/commands are for submitters; the review Mini App and
+      // admin commands are scoped to owner chats only.
+      const menu = await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } });
+      for (const oid of owners(env))
+        await tg(env, 'setChatMenuButton', { chat_id: oid, menu_button: { type: 'commands' } });
+      const publicCommands = [
         { command: 'start', description: '投稿说明' },
         { command: 'help', description: '投稿说明' },
         { command: 'my', description: '查我的投稿状态' },
         { command: 'withdraw', description: '撤回投稿（/withdraw 编号）' },
-        { command: 'admin', description: '审核（管理员）' },
-        { command: 'pin', description: '发频道置顶（管理员）' },
-        { command: 'pingroup', description: '发讨论组置顶（管理员）' }
-      ] });
+        { command: 'mychannels', description: '我的频道和投稿链接（频道主）' },
+        { command: 'connect', description: '接入我的频道（/connect @频道）' },
+        { command: 'review', description: '审核我频道的待审投稿' },
+        { command: 'history', description: '我频道的审核记录' },
+        { command: 'stats', description: '我频道的投稿统计' }
+      ];
+      const commands = await tg(env, 'setMyCommands', { commands: publicCommands });
+      for (const oid of owners(env))
+        await tg(env, 'setMyCommands', { scope: { type: 'chat', chat_id: oid }, commands: [...publicCommands,
+          { command: 'admin', description: '审核待审投稿（管理员）' },
+          { command: 'scheduled', description: '排期列表（管理员）' },
+          { command: 'banned', description: '黑名单（管理员）' },
+        ] });
+      await tg(env, 'setMyDescription', { description: '频道投稿审核 bot。读者从你的专属链接投稿，你在私聊点按钮审核发布，不用部署、不用服务器。把 bot 拉进你的频道设为管理员，再发 /mychannels 拿投稿链接。' });
+      await tg(env, 'setMyShortDescription', { short_description: '拉进频道就能收投稿，私聊点按钮审核。' });
       const info = await tg(env, 'getWebhookInfo', {});
       const chat = await tg(env, 'getChat', { chat_id: env.CHANNEL_ID || '@yourchannel' });
       return Response.json({ ok: !!(webhook.ok && menu.ok && commands.ok),
@@ -604,19 +1001,23 @@ export default {
         last_error: info.result?.last_error_message || null,
         pinned_message_id: chat.result?.pinned_message?.message_id ?? null });
     }
-    if (url.pathname === '/pin-group') {
+    if (url.pathname === '/push-review') {
       const secret = url.searchParams.get('secret') || '';
       if (!env.WEBHOOK_SECRET || !timingSafeEqual(secret, env.WEBHOOK_SECRET))
         return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
-      const r = await sendGroupPin(env);
-      return Response.json(r, { status: r.ok ? 200 : 502 });
+      const { results } = await env.DB.prepare(
+        "SELECT id,status FROM submissions WHERE status IN ('pending','failed') ORDER BY id ASC LIMIT 10").all();
+      for (const oid of owners(env)) await sendReviewList(env, oid, oid);
+      return Response.json({ ok: true, pending: results.map(r => r.id) });
     }
-    if (url.pathname === '/admin') return new Response(adminHtml, { headers: { 'content-type': 'text/html;charset=utf-8' } });
+    if (url.pathname === '/admin') return new Response(adminHtml, { headers: { 'content-type': 'text/html;charset=utf-8', 'cache-control': 'no-store' } });
     if (url.pathname.startsWith('/api/') && req.method === 'POST') return api(env, req);
     if (url.pathname === '/webhook' && req.method === 'POST') {
       if (env.WEBHOOK_SECRET && req.headers.get('x-telegram-bot-api-secret-token') !== env.WEBHOOK_SECRET)
         return new Response('forbidden', { status: 403 });
       const update = await req.json().catch(() => null);
+      await ensureSchema(env);
+      if (update?.my_chat_member) await handleMyChatMember(env, update.my_chat_member);
       if (update?.message) await handleMessage(env, update.message, url.origin);
       if (update?.callback_query) await handleCallback(env, update.callback_query);
       return new Response('ok');
@@ -624,14 +1025,17 @@ export default {
     return new Response('submission bot');
   },
   async scheduled(event, env, ctx) {
+    await ensureSchema(env);
     const { results } = await env.DB.prepare(
       "SELECT * FROM submissions WHERE status='scheduled' AND scheduled_at<=? ORDER BY scheduled_at ASC LIMIT 10").bind(now()).all();
     for (const sub of results) await publish(env, sub);
-    // subscriber snapshot (Bot API cannot give views; member count only)
-    for (const ch of channels(env)) {
-      const j = await tg(env, 'getChatMemberCount', { chat_id: ch });
+    // subscriber snapshot per tenant (Bot API cannot give views; member count only)
+    const { results: tenants } = await env.DB.prepare(
+      'SELECT chat_id FROM tenants WHERE active=1 ORDER BY id ASC LIMIT 50').all();
+    for (const t of tenants) {
+      const j = await tg(env, 'getChatMemberCount', { chat_id: t.chat_id });
       if (j.ok) await env.DB.prepare('INSERT INTO subscriber_snapshots(channel_id,count,taken_at) VALUES(?,?,?)')
-        .bind(ch, j.result, now()).run();
+        .bind(t.chat_id, j.result, now()).run();
     }
   }
 };

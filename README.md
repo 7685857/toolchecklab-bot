@@ -2,7 +2,7 @@
 
 # Telegram Channel Submission & Review Bot
 
-**Readers submit in a private chat. Admins review in a Mini App. Approved posts go to the channel.**
+**Readers submit in a private chat. Channel admins review with inline buttons. Approved posts go to the channel.**
 
 No server. Cloudflare Workers + D1, plain JavaScript, no build step.<br>
 The free tier is enough for a small channel — no Docker, no HTTPS setup of your own.
@@ -19,42 +19,54 @@ The free tier is enough for a small channel — no Docker, no HTTPS setup of you
 
 ---
 
-Running in production for [工具体检站 @toolchecklab](https://t.me/toolchecklab), submissions via [@toolchecklab_bot](https://t.me/toolchecklab_bot). This is the same code, with channel, admin IDs and database ID replaced by placeholders.
+Running in production for [工具体检站 @toolchecklab](https://t.me/toolchecklab), submissions via [@toolchecklab_bot](https://t.me/toolchecklab_bot). This is the same code, with channel, admin IDs and database ID replaced by placeholders, and one-off posting endpoints for that channel removed.
+
+## Use it without deploying (multi-tenant)
+
+The hosted bot serves any channel. No server, no setup on your side:
+
+1. Add [@toolchecklab_bot](https://t.me/toolchecklab_bot) to your channel as an admin with post permission.
+2. DM the bot `/mychannels` to get your channel's submission link (`t.me/toolchecklab_bot?start=t<id>`). If it doesn't show up, send `/connect @yourchannel`.
+3. Put the link in your channel description or pinned post. Readers submit through it; review cards land in the channel admins' private chats — publish, schedule 1 hour out, reject with a reason, or blacklist, all by button.
+4. `/review`, `/history`, `/stats`, `/scheduled`, `/banned` only ever show your own channel. Review rights follow channel admins in real time.
+5. Remove the bot or demote it and submissions pause automatically; add it back as admin and they resume.
+
+Channels are isolated: submissions, blacklists, duplicate checks and stats are scoped per channel, and nobody else — including the bot operator — can review your channel's queue.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Reader] -->|private chat<br/>text / photo / video / file| B[Bot]
+    A[Reader] -->|submission link<br/>text / photo / video / file| B[Bot]
     B --> C[(D1 queue)]
-    C --> D[Mini App review]
-    D -->|approve / schedule| E[Channel post]
+    C --> D[Review card in admin DM]
+    D -->|publish / schedule| E[Channel post]
     D -->|reject with reason| A
     E -->|result notice| A
-    B -.->|new submission alert| F[Admin / review group]
 ```
 
-1. A reader sends a post to the bot and picks the target channel, signed or anonymous.
-2. The submission lands in a D1 queue; admins (and optionally a review group) get notified.
-3. An admin reviews in the Mini App: edit, add tags and a link button, then publish now, schedule, or reject with a reason.
+1. A reader opens the channel's submission link and sends a post, signed or anonymous.
+2. The submission lands in a D1 queue; the channel's admins get a review card in their private chat with the bot.
+3. An admin publishes now, schedules, rejects with a reason, or blacklists the submitter.
 4. The submitter is notified either way, and can check status with `/my` or withdraw before publishing.
+
+Review happens in chat, not a web page — no Mini App needs to load. A Mini App review page is still included for the home channel (`CHANNEL_ID`) admins.
 
 ## Features
 
 | Area | What you get |
 |---|---|
+| Multi-tenant | Any channel can connect by adding the bot as admin; per-channel submission links, queues, blacklists and stats |
 | Submissions | Text, photos, videos, files, GIFs; multi-photo albums merged into one submission; media stored by `file_id`, never re-hosted |
-| Channels | Multiple channels via `CHANNELS`; submitters pick the target, review page filters by channel |
 | Identity | Signed or anonymous posting, changeable until the post is processed |
-| Review | Mini App with five tabs — pending, scheduled, processed, blacklist, stats — following Telegram light/dark theme |
-| Editing | Edit before publishing (original kept), `#tags` captured automatically and editable, per-post link button |
-| Scheduling | Publish now or schedule; scheduled posts can be cancelled; a cron sweep publishes what's due |
+| Review | Inline-button review cards in admin DMs; `/review` lists what's pending, `/history` shows processed records, `/stats` shows counts and approval rate |
+| Scheduling | Publish now or 1 hour out from the card; cron sweep publishes what's due |
 | Feedback | `/my` shows your latest 10 submissions with status and rejection reason; rejections carry a reason back to the submitter |
-| Withdrawal | Submitters can withdraw a pending or scheduled post (button, or `/withdraw <id>`) |
-| Moderation | Blacklist UI (block/unblock by user ID, one-tap block from a pending card), rate limits (3/hour, 10/day), duplicate blocking within 7 days |
-| Reliability | Publish failures notify admins by DM and can be retried; HTTP 429 backs off using `retry_after` |
-| Stats | Subscriber-count snapshots, approval rate, top tags |
-| Extras | Channel footer template (`FOOTER_TEXT`), default button on every post (`BUTTON_TEXT` / `BUTTON_URL`), `/pin` and `/pingroup` for formatted pinned messages |
+| Withdrawal | Submitters can withdraw a pending or scheduled post (`/withdraw <id>`) |
+| Moderation | Per-channel blacklist, rate limits (3/hour, 10/day), duplicate blocking within 7 days |
+| Reliability | Publish failures notify admins by DM and can be retried from `/review`; HTTP 429 backs off using `retry_after` |
+| Stats | Subscriber-count snapshots per channel, approval rate, top tags |
+| Home channel | Footer template (`FOOTER_TEXT`), default link button, optional review-group alerts, Mini App review page |
 
 Not included: view counts. The Bot API does not expose them, so only subscriber counts are tracked.
 
@@ -65,10 +77,14 @@ Not included: view counts. The Bot API does not expose them, so only subscriber 
 | `/start`, `/help` | anyone | How to submit |
 | `/my` | anyone | Your latest 10 submissions and their status |
 | `/withdraw <id>` | submitter | Withdraw a pending or scheduled submission |
-| `/admin` | admins | Open the review Mini App |
-| `/pin`, `/pingroup` | admins | Post and pin a formatted message in the channel / discussion group |
+| `/mychannels` | channel admins | Your channels and their submission links |
+| `/connect @channel` | channel admins | Connect a channel manually |
+| `/review`, `/admin` | channel admins | Pending submissions as review cards |
+| `/history` | channel admins | Recent review records (`/history 20` for more) |
+| `/stats` | channel admins | Submission stats for your channel |
+| `/scheduled`, `/banned` | channel admins | Scheduled posts / blacklist (read-only) |
 
-## Deploy
+## Deploy your own
 
 You need: a Telegram bot token from [@BotFather](https://t.me/BotFather), and a Cloudflare account with `wrangler` installed.
 
@@ -85,12 +101,13 @@ Copy `wrangler.toml.example` to `wrangler.toml`, fill in the `database_id` from 
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `CHANNELS` | yes | Target channel(s), comma-separated, e.g. `@yourchannel,@anotherchannel` |
-| `OWNER_IDS` | yes | Admin Telegram numeric ID(s), comma-separated |
-| `PUBLIC_BASE_URL` | yes | The Worker's public URL, e.g. `https://your-worker.your-subdomain.workers.dev` |
-| `REVIEW_GROUP_ID` | no | Group notified about new submissions |
-| `FOOTER_TEXT` | no | Text appended to every published post |
-| `BUTTON_TEXT` / `BUTTON_URL` | no | Default link button on every post, e.g. a submission entry |
+| `CHANNEL_ID` | yes | Your home channel, e.g. `@yourchannel`. Submissions without a channel link land here |
+| `BOT_USERNAME` | yes | Your bot's username, used to build submission links |
+| `OWNER_IDS` | yes | Home-channel admin Telegram numeric ID(s), comma-separated |
+| `CHANNELS` | no | Extra channels for the Mini App filter |
+| `REVIEW_GROUP_ID` | no | Group notified about new home-channel submissions |
+| `FOOTER_TEXT` | no | Text appended to home-channel posts |
+| `BUTTON_TEXT` / `BUTTON_URL` | no | Default link button on home-channel posts |
 
 **3. Set secrets and deploy**
 
@@ -102,20 +119,15 @@ wrangler deploy
 
 **4. Connect Telegram**
 
-```bash
-# Run locally; never send your token to any chat
-curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
-  -d url=<PUBLIC_BASE_URL>/webhook \
-  -d secret_token=<WEBHOOK_SECRET>
-```
-
-Then in BotFather, set the bot's Menu Button URL to `<PUBLIC_BASE_URL>/admin`.
+Open `https://<your-worker>/setup?secret=<WEBHOOK_SECRET>` once. It sets the webhook (including `my_chat_member`, which is how new channels auto-connect), commands and bot description.
 
 **5. Add the bot to your channel**
 
-Add it as an admin with post permission. For the discussion-group pin, also add it to the discussion group with pin permission.
+Add it as an admin with post permission. Other channel owners can then connect their own channels the same way.
 
-> If your users open the Mini App from mainland China, bind your own domain — `workers.dev` is unreliable there. Add a custom domain to the Worker in the Cloudflare dashboard.
+Schema migrations for existing databases run automatically on Worker startup.
+
+> If your admins open the Mini App from mainland China, bind your own domain — `workers.dev` is unreliable there. Chat-button review does not depend on it.
 
 ## Local check
 
@@ -125,7 +137,8 @@ node --check src/index.js
 
 ## Security notes
 
-- The review page's `initData` is verified server-side (HMAC and expiry); user info from the frontend is never trusted.
+- Review rights are checked against live channel-admin status; being an admin of one channel grants nothing on another.
+- The Mini App's `initData` is verified server-side (HMAC and expiry); user info from the frontend is never trusted.
 - The webhook checks `secret_token`.
 - Media is referenced by `file_id` only; nothing is downloaded or re-hosted.
 

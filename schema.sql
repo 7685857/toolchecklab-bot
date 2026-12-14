@@ -1,5 +1,15 @@
+CREATE TABLE IF NOT EXISTS tenants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL UNIQUE,
+  username TEXT, title TEXT, added_by INTEGER,
+  active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_username ON tenants(username) WHERE username IS NOT NULL;
+CREATE TABLE IF NOT EXISTS user_prefs (
+  user_id INTEGER PRIMARY KEY, tenant_id INTEGER, updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS submissions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tenant_id INTEGER,
   channel_id TEXT NOT NULL DEFAULT '@yourchannel',
   user_id INTEGER NOT NULL, username TEXT, text TEXT NOT NULL DEFAULT '', edited_text TEXT,
   media_type TEXT, media_file_id TEXT, media_json TEXT, media_group_id TEXT,
@@ -13,8 +23,12 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE INDEX IF NOT EXISTS idx_sub_status ON submissions(status, scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_sub_user_time ON submissions(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_sub_fp ON submissions(fingerprint, created_at);
+CREATE INDEX IF NOT EXISTS idx_sub_tenant ON submissions(tenant_id, status);
 CREATE TABLE IF NOT EXISTS subscriber_snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id TEXT NOT NULL,
   count INTEGER NOT NULL, taken_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS banned_users (user_id INTEGER PRIMARY KEY, banned_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS banned_users (
+  tenant_id INTEGER NOT NULL DEFAULT 1, user_id INTEGER NOT NULL, banned_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, user_id)
+);

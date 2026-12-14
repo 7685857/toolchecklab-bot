@@ -5,13 +5,13 @@ workers_dev = true
 
 [vars]
 CHANNEL_ID = "@yourchannel"
-CHANNELS = "@yourchannel,@anotherchannel"
+BOT_USERNAME = "your_submit_bot"
+CHANNELS = "@yourchannel"
 OWNER_IDS = "123456789"
 REVIEW_GROUP_ID = ""
 FOOTER_TEXT = ""
-BUTTON_TEXT = "投稿你的工具"
-BUTTON_URL = "https://t.me/your_bot"
-PUBLIC_BASE_URL = "https://your-worker.your-subdomain.workers.dev"
+BUTTON_TEXT = ""
+BUTTON_URL = ""
 
 [[d1_databases]]
 binding = "DB"

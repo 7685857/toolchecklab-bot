@@ -2,7 +2,7 @@
 
 # Telegram 频道投稿审核 Bot
 
-**读者私聊投稿，管理员在 Mini App 里审核，批准后发到频道。**
+**读者私聊投稿，频道管理员在私聊里点按钮审核，批准后发到频道。**
 
 不用服务器。Cloudflare Workers + D1，纯 JavaScript，无构建步骤。<br>
 免费额度够小频道用 — 不用 Docker，不用自己配 HTTPS。
@@ -19,42 +19,54 @@
 
 ---
 
-线上跑在[工具体检站 @toolchecklab](https://t.me/toolchecklab)，投稿入口 [@toolchecklab_bot](https://t.me/toolchecklab_bot)。代码就是线上这份，频道、管理员 ID 和数据库 ID 换成了占位。
+线上跑在[工具体检站 @toolchecklab](https://t.me/toolchecklab)，投稿入口 [@toolchecklab_bot](https://t.me/toolchecklab_bot)。代码就是线上这份，频道、管理员 ID 和数据库 ID 换成了占位，该频道的一次性发帖端点已剔除。
+
+## 不用部署，直接用（多租户）
+
+托管的这个 bot 任何频道都能用，不用自己搭：
+
+1. 把 [@toolchecklab_bot](https://t.me/toolchecklab_bot) 拉进你的频道，设为管理员，给发帖权限。
+2. 私聊 bot 发 `/mychannels`，拿到你频道的专属投稿链接（`t.me/toolchecklab_bot?start=t编号`）。没显示就发 `/connect @你的频道用户名`。
+3. 链接放频道简介或置顶。读者点进来投稿，审核卡推到频道管理员私聊，点按钮发布、1 小时后发、带理由拒绝或拉黑。
+4. `/review`、`/history`、`/stats`、`/scheduled`、`/banned` 只看自己频道。审核权跟频道管理员走，增删管理员自动生效。
+5. bot 被移出频道或降权，投稿自动暂停；重新加回管理员自动恢复。
+
+频道之间隔离：投稿、黑名单、重复拦截、统计都按频道分开，别人（包括 bot 运营者）审不了你频道的稿。
 
 ## 怎么跑
 
 ```mermaid
 flowchart LR
-    A[读者] -->|私聊投稿<br/>文字 / 图片 / 视频 / 文件| B[Bot]
+    A[读者] -->|专属投稿链接<br/>文字 / 图片 / 视频 / 文件| B[Bot]
     B --> C[(D1 队列)]
-    C --> D[Mini App 审核]
-    D -->|批准 / 定时| E[发到频道]
+    C --> D[管理员私聊审核卡]
+    D -->|发布 / 定时| E[发到频道]
     D -->|拒绝并说明理由| A
     E -->|结果通知| A
-    B -.->|新投稿通知| F[管理员 / 审核群]
 ```
 
-1. 读者把稿子发给 bot，选目标频道，选署名还是匿名。
-2. 投稿进 D1 队列，管理员收到通知，可选同步通知审核群。
-3. 管理员在 Mini App 里审核：改稿、加标签和链接按钮，然后立即发布、定时发布，或带理由拒绝。
-4. 结果都会通知投稿人；投稿人可用 `/my` 查状态，发布前可撤回。
+1. 读者点频道的投稿链接进来发稿，选署名还是匿名。
+2. 投稿进 D1 队列，频道管理员私聊收到审核卡。
+3. 管理员点按钮立即发布、定时、带理由拒绝或拉黑投稿人。
+4. 结果通知投稿人；投稿人可用 `/my` 查状态，发布前可撤回。
+
+审核在聊天里点按钮，不依赖网页加载。Mini App 审核页还在，只给主频道（`CHANNEL_ID`）管理员用。
 
 ## 功能
 
 | 方面 | 内容 |
 |---|---|
+| 多租户 | 任何频道把 bot 拉进设管理员就能接入；专属投稿链接、队列、黑名单、统计按频道隔离 |
 | 投稿 | 文字、图片、视频、文件、动图；媒体组多图合并一条；媒体存 `file_id` 不转存 |
-| 频道 | `CHANNELS` 配多个频道，投稿时选目标，审核页按频道筛选 |
 | 署名 | 署名还是匿名投稿人自己选，处理前能改选 |
-| 审核 | Mini App 五个页签 — 待审、排期、已处理、黑名单、统计 — 深色浅色跟随 Telegram 主题 |
-| 编辑 | 发布前能改稿（原文保留），`#标签` 自动记下且可改，每条帖可加链接按钮 |
-| 定时 | 立即发布或定时发布，已排期的能取消，Cron 扫到期队列发布 |
+| 审核 | 管理员私聊审核卡点按钮；`/review` 看待审，`/history` 看记录，`/stats` 看统计和通过率 |
+| 定时 | 审核卡可立即发布或 1 小时后发，Cron 扫到期队列发布 |
 | 反馈 | `/my` 查自己最近 10 条投稿及状态，拒绝理由回给投稿人 |
-| 撤回 | 投稿人可撤回待审或排期投稿（按钮，或 `/withdraw 编号`） |
-| 防滥用 | 黑名单界面（按 ID 拉黑/移出，待审卡片一键拉黑），限频 3 条/小时、10 条/天，7 天内重复投稿拦截 |
-| 可靠性 | 发布失败私聊通知管理员，已处理里能重试；429 按 `retry_after` 自动退避 |
-| 统计 | 订阅数快照、通过率、常用标签 |
-| 其他 | 频道页脚模板 `FOOTER_TEXT`，每帖默认按钮 `BUTTON_TEXT` / `BUTTON_URL`，`/pin`、`/pingroup` 带格式发置顶 |
+| 撤回 | 投稿人可撤回待审或排期投稿（`/withdraw 编号`） |
+| 防滥用 | 黑名单按频道隔离，限频 3 条/小时、10 条/天，7 天内重复投稿拦截 |
+| 可靠性 | 发布失败私聊通知管理员，`/review` 里能重试；429 按 `retry_after` 自动退避 |
+| 统计 | 每频道订阅数快照、通过率、常用标签 |
+| 主频道 | 页脚模板 `FOOTER_TEXT`、每帖默认按钮、审核群通知、Mini App 审核页 |
 
 没做的：阅读量 Bot API 拿不到，只有订阅数。
 
@@ -65,10 +77,14 @@ flowchart LR
 | `/start`、`/help` | 所有人 | 投稿说明 |
 | `/my` | 所有人 | 查自己最近 10 条投稿状态 |
 | `/withdraw 编号` | 投稿人 | 撤回待审或排期投稿 |
-| `/admin` | 管理员 | 打开审核 Mini App |
-| `/pin`、`/pingroup` | 管理员 | 在频道 / 讨论组带格式发置顶并置顶 |
+| `/mychannels` | 频道管理员 | 我的频道和投稿链接 |
+| `/connect @频道` | 频道管理员 | 手动接入频道 |
+| `/review`、`/admin` | 频道管理员 | 待审投稿审核卡 |
+| `/history` | 频道管理员 | 审核记录（`/history 20` 看 20 条） |
+| `/stats` | 频道管理员 | 本频道投稿统计 |
+| `/scheduled`、`/banned` | 频道管理员 | 排期列表 / 黑名单（只读） |
 
-## 部署
+## 自己部署一份
 
 需要：[@BotFather](https://t.me/BotFather) 建的 bot token，一个 Cloudflare 账号，本机装好 `wrangler`。
 
@@ -85,12 +101,13 @@ wrangler d1 execute toolchecklab-bot --remote --file=schema.sql
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `CHANNELS` | 是 | 目标频道，多个逗号分隔，如 `@yourchannel,@anotherchannel` |
-| `OWNER_IDS` | 是 | 管理员 Telegram 数字 ID，多个逗号分隔 |
-| `PUBLIC_BASE_URL` | 是 | Worker 公开地址，如 `https://your-worker.your-subdomain.workers.dev` |
-| `REVIEW_GROUP_ID` | 否 | 新投稿同步通知的审核群 ID |
-| `FOOTER_TEXT` | 否 | 每条发布自动附在正文末尾的页脚 |
-| `BUTTON_TEXT` / `BUTTON_URL` | 否 | 每帖默认链接按钮，如投稿入口 |
+| `CHANNEL_ID` | 是 | 你的主频道，如 `@yourchannel`。没带链接的投稿默认投这里 |
+| `BOT_USERNAME` | 是 | 你的 bot 用户名，拼投稿链接用 |
+| `OWNER_IDS` | 是 | 主频道管理员 Telegram 数字 ID，多个逗号分隔 |
+| `CHANNELS` | 否 | Mini App 筛选用的额外频道 |
+| `REVIEW_GROUP_ID` | 否 | 主频道新投稿同步通知的审核群 ID |
+| `FOOTER_TEXT` | 否 | 主频道每条发布自动附的页脚 |
+| `BUTTON_TEXT` / `BUTTON_URL` | 否 | 主频道每帖默认链接按钮 |
 
 **3. 填 secret 并部署**
 
@@ -102,20 +119,15 @@ wrangler deploy
 
 **4. 接 Telegram**
 
-```bash
-# 本机执行，token 不要发到任何聊天里
-curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
-  -d url=<PUBLIC_BASE_URL>/webhook \
-  -d secret_token=<WEBHOOK_SECRET>
-```
-
-然后在 BotFather 里给 bot 设 Menu Button，URL 填 `<PUBLIC_BASE_URL>/admin`。
+浏览器打开一次 `https://<你的-worker>/setup?secret=<WEBHOOK_SECRET>`。它会设 webhook（带 `my_chat_member`，新频道靠它自动接入）、命令和 bot 描述。
 
 **5. 把 bot 加进频道**
 
-加为管理员，给发帖权限。讨论组置顶还要把 bot 加进讨论组，给置顶权限。
+加为管理员，给发帖权限。其他频道主之后用同样方式接入自己的频道。
 
-> 国内打开 Mini App 建议绑自己的域名，`workers.dev` 不稳。在 Cloudflare 后台给 Worker 加自定义域名就行。
+旧库表结构迁移 Worker 启动时自动跑，不用手动改。
+
+> 国内打开 Mini App 建议绑自己的域名，`workers.dev` 不稳。聊天按钮审核不依赖它。
 
 ## 本地检查
 
@@ -125,7 +137,8 @@ node --check src/index.js
 
 ## 安全说明
 
-- 审核页的 `initData` 在服务端校验 HMAC 和过期时间，不信前端传的用户信息。
+- 审核权实时查频道管理员身份；一个频道的管理员对别的频道没有任何权限。
+- Mini App 的 `initData` 在服务端校验 HMAC 和过期时间，不信前端传的用户信息。
 - webhook 带 `secret_token` 校验。
 - 媒体只存 `file_id` 引用，不下载、不转存。
 
