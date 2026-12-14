@@ -1,0 +1,6 @@
+.wrangler/
+wrangler.toml
+*.secret
+*secret*.txt
+.env
+node_modules/

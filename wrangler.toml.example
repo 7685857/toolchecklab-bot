@@ -1,0 +1,26 @@
+name = "toolchecklab-bot"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+CHANNEL_ID = "@yourchannel"
+CHANNELS = "@yourchannel,@anotherchannel"
+OWNER_IDS = "123456789"
+REVIEW_GROUP_ID = ""
+FOOTER_TEXT = ""
+BUTTON_TEXT = "投稿你的工具"
+BUTTON_URL = "https://t.me/your_bot"
+PUBLIC_BASE_URL = "https://your-worker.your-subdomain.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "toolchecklab-bot"
+database_id = "replace-with-your-d1-database-id"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+# Secrets, set with wrangler, never commit:
+# wrangler secret put BOT_TOKEN
+# wrangler secret put WEBHOOK_SECRET
