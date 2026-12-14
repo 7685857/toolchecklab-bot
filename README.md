@@ -52,7 +52,7 @@ flowchart LR
 1. A reader opens the channel's submission link and sends a post, signed or anonymous.
 2. The submission lands in a D1 queue; the channel's admins get a review card in their private chat with the bot.
 3. An admin publishes now, schedules, rejects with a reason, or blacklists the submitter.
-4. The submitter is notified either way, and can check status with `/my` or withdraw before publishing.
+4. The submitter is notified either way, and can check status with `/my`, edit a pending submission by editing the original message (or `/edit`), message the reviewers with `/msg`, see their own counts with `/me`, or withdraw before publishing.
 
 Review happens in chat, not a web page — no Mini App needs to load. A Mini App review page is still included for the home channel (`CHANNEL_ID`) admins.
 
@@ -66,6 +66,9 @@ Review happens in chat, not a web page — no Mini App needs to load. A Mini App
 | Review | Inline-button review cards in admin DMs; `/review` lists what's pending, `/history` shows processed records, `/stats` shows counts and approval rate |
 | Scheduling | Publish now or 1 hour out from the card; cron sweep publishes what's due |
 | Feedback | `/my` shows your latest 10 submissions with status and rejection reason; rejections carry a reason back to the submitter |
+| Editing | While pending, editing the original Telegram message syncs the submission (text and media); `/edit <id> <text>` does the same, bare `/edit` shows a preview. Edits stop once scheduled, published, rejected, or rewritten by a reviewer |
+| Messages | `/msg <id> <text>` forwards a note to that channel's admins only (max 5/hour per submitter; one-way, no reply channel) |
+| Submitter stats | `/me` shows your submission counts by status and your latest 3 |
 | Withdrawal | Submitters can withdraw a pending or scheduled post (`/withdraw <id>`) |
 | Moderation | Per-channel blacklist, rate limits (3/hour, 10/day), duplicate blocking within 7 days |
 | Reliability | Publish failures notify admins by DM and can be retried from `/review`; HTTP 429 backs off using `retry_after` |
@@ -81,6 +84,9 @@ Not included: view counts. The Bot API does not expose them, so only subscriber 
 |---|---|---|
 | `/start`, `/help` | anyone | How to submit |
 | `/my` | anyone | Your latest 10 submissions and their status |
+| `/me` | anyone | Your submission counts by status |
+| `/edit <id> <text>` | submitter | Edit a pending submission (or reply to it with `/edit <text>`; bare `/edit` previews) |
+| `/msg <id> <text>` | submitter | Message that channel's reviewers about your submission |
 | `/withdraw <id>` | submitter | Withdraw a pending or scheduled submission |
 | `/mychannels` | channel admins | Your channels and their submission links |
 | `/connect @channel` | channel admins | Connect a channel manually |

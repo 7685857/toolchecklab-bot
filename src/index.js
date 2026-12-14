@@ -74,6 +74,12 @@ function ensureSchema(env) {
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS user_prefs (
       user_id INTEGER PRIMARY KEY, tenant_id INTEGER, updated_at INTEGER NOT NULL)`).run();
     try { await env.DB.prepare('ALTER TABLE submissions ADD COLUMN tenant_id INTEGER').run(); } catch {}
+    try { await env.DB.prepare('ALTER TABLE submissions ADD COLUMN source_message_id INTEGER').run(); } catch {}
+    try { await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_sub_source ON submissions(user_id, source_message_id)').run(); } catch {}
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS message_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      submission_id INTEGER, tenant_id INTEGER, created_at INTEGER NOT NULL)`).run();
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_msglog_user_time ON message_log(user_id, created_at)').run();
     const cols = await env.DB.prepare('PRAGMA table_info(banned_users)').all();
     if (!(cols.results || []).some(c => c.name === 'tenant_id')) {
       await env.DB.prepare(`CREATE TABLE IF NOT EXISTS banned_users_new (
@@ -181,6 +187,16 @@ function publishText(env,sub,tenant){
   return t;
 }
 const mediaList=sub=>{try{const a=JSON.parse(sub.media_json||'[]');if(Array.isArray(a)&&a.length)return a}catch{} return sub.media_file_id?[{type:sub.media_type,file_id:sub.media_file_id}]:[]};
+function extractMedia(msg) {
+  return msg.photo ? { type:'photo', file_id: msg.photo[msg.photo.length-1].file_id }
+    : msg.video ? { type:'video', file_id: msg.video.file_id }
+    : msg.animation ? { type:'animation', file_id: msg.animation.file_id }
+    : msg.document ? { type:'document', file_id: msg.document.file_id } : null;
+}
+async function fingerprintFor(text, medias) {
+  const ids = (medias || []).map(m => m.file_id).filter(Boolean);
+  return sha256Hex((ids.length ? ids.join('|') + '|' : '') + String(text || '').toLowerCase().replace(/\s+/g, ' '));
+}
 async function publish(env, sub) {
   const tenant = sub.tenant_id ? await getTenant(env, sub.tenant_id) : await legacyTenant(env);
   const chat_id = tenant?.chat_id || sub.channel_id || channels(env)[0];
@@ -446,6 +462,179 @@ async function sendStats(env, chatId, userId) {
   return send(env, chatId, lines.join('\n'));
 }
 
+// --- Submitter-side edit / message / stats ---
+// A submission can be edited by its submitter only while it is pending and
+// the reviewer has not rewritten it (edited_text empty). Editing the
+// original Telegram message syncs through edited_message updates; /edit
+// does the same from a command. /msg forwards a note to that tenant's
+// admins (one-way: admins have no reply channel back through the bot).
+function editBlockReason(sub) {
+  if (sub.status !== 'pending') {
+    const why = { scheduled:'已经排期了', published:'已经发布了', rejected:'已经处理完了，这次没选中',
+      withdrawn:'已经撤回了', approved:'已经通过审核了', failed:'发布失败，等管理员处理',
+      cancelled:'已经取消了' }[sub.status] || '已经处理完了';
+    return `投稿 #${sub.id} ${why}，不能再改。`;
+  }
+  if (String(sub.edited_text || '').trim())
+    return `投稿 #${sub.id} 审核员已经改过稿了，你这边再改不会生效。有要补充的发 /msg ${sub.id} 内容。`;
+  return null;
+}
+async function freshSub(env, id) {
+  return env.DB.prepare(`SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.id=?`).bind(id).first();
+}
+async function findOwnBySource(env, userId, sourceMessageId) {
+  if (!sourceMessageId) return null;
+  const direct = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? AND s.source_message_id=? ORDER BY s.id DESC LIMIT 1`)
+    .bind(userId, sourceMessageId).first();
+  if (direct) return direct;
+  // Media groups: each item keeps its own source_message_id in media_json.
+  const { results } = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? AND s.media_group_id IS NOT NULL ORDER BY s.id DESC LIMIT 100`)
+    .bind(userId).all();
+  return results.find(r => mediaList(r).some(m => m.source_message_id === sourceMessageId)) || null;
+}
+function subPreview(sub) {
+  const where = sub.tenant_title || (sub.tenant_username ? '@' + sub.tenant_username : sub.channel_id || '');
+  const lines = [`投稿 #${sub.id} · ${STATUS_LABEL[sub.status] || sub.status} · 投到 ${where}`];
+  const body = String(sub.edited_text || sub.text || '').trim();
+  lines.push('', body || '（无文字）');
+  const medias = mediaList(sub);
+  if (medias.length) lines.push('', `带 ${medias.length} 个媒体（${medias.map(m =>
+    ({photo:'图片',video:'视频',document:'文件',animation:'动图'}[m.type] || '媒体')).join('、')}）`);
+  if (sub.tags) lines.push(`标签：${sub.tags}`);
+  const blocked = editBlockReason(sub);
+  lines.push('', blocked || '待审中，可以改：直接编辑原投稿消息，或回复它发 /edit 新内容。');
+  return lines.join('\n');
+}
+// Apply a submitter edit. media (when given) replaces the item that came
+// from sourceMessageId; for a single-media post that is the only item.
+async function applySubmitterEdit(env, sub, { text, media, sourceMessageId }) {
+  let medias = mediaList(sub);
+  if (media) {
+    const item = { type: media.type, file_id: media.file_id, source_message_id: sourceMessageId || sub.source_message_id };
+    const idx = medias.findIndex(m => m.source_message_id && m.source_message_id === sourceMessageId);
+    if (idx >= 0) medias[idx] = item;
+    else if (medias.length <= 1) medias = [item];
+    else if (sourceMessageId && sourceMessageId === sub.source_message_id) medias[0] = item;
+    else return { ok:false, error:'这组媒体里对不上你编辑的那一条，改动没有同步。发 /edit ' + sub.id + ' 新内容 可以改文字。' };
+  }
+  const fp = await fingerprintFor(text, medias);
+  await env.DB.prepare(
+    `UPDATE submissions SET text=?,tags=?,media_type=?,media_file_id=?,media_json=?,fingerprint=? WHERE id=?`)
+    .bind(text, extractTags(text) || null,
+      medias[0]?.type || null, medias[0]?.file_id || null,
+      medias.length ? JSON.stringify(medias) : null, fp, sub.id).run();
+  return { ok:true, fresh: await freshSub(env, sub.id) };
+}
+async function notifyAdminsUpdated(env, fresh) {
+  const tenant = fresh.tenant_id ? await getTenant(env, fresh.tenant_id) : await legacyTenant(env);
+  if (!tenant) return;
+  for (const oid of await tenantAdminIds(env, tenant)) {
+    await send(env, oid, `投稿 #${fresh.id} 投稿人刚改了内容，下面是新版，旧审核卡不用管。`);
+    await sendReviewCard(env, oid, fresh);
+  }
+}
+async function handleEditedMessage(env, msg) {
+  if (!msg || msg.chat?.type !== 'private' || !msg.from?.id) return;
+  const sub = await findOwnBySource(env, msg.from.id, msg.message_id);
+  if (!sub) return; // not a submission (or submitted before source ids existed)
+  const blocked = editBlockReason(sub);
+  if (blocked) return send(env, msg.chat.id, blocked + '这次编辑没有同步。');
+  let text = (msg.text || msg.caption || '').trim();
+  const media = extractMedia(msg);
+  // In a media group the caption usually sits on one item; editing another
+  // item arrives with an empty caption and must not wipe the group text.
+  if (!text && sub.media_group_id && msg.message_id !== sub.source_message_id) text = sub.text || '';
+  if (text.length > 3500) return send(env, msg.chat.id, '太长了，控制在 3500 字内，这次编辑没有同步。');
+  if (!media && !mediaList(sub).length && text.length < 10)
+    return send(env, msg.chat.id, '改完太短了，这次编辑没有同步。');
+  const r = await applySubmitterEdit(env, sub, { text, media, sourceMessageId: msg.message_id });
+  if (!r.ok) return send(env, msg.chat.id, r.error);
+  await send(env, msg.chat.id, `已同步到投稿 #${sub.id}，还在待审。`);
+  await notifyAdminsUpdated(env, r.fresh);
+}
+const cmdArg = (text, name) => text.replace(new RegExp('^/' + name + '(?:@[A-Za-z0-9_]+)?\\s*', 'i'), '').trim();
+// Resolve the target submission for /edit and /msg: a reply wins, otherwise
+// the first token must be the submission number.
+async function resolveOwnTarget(env, msg, argText) {
+  const replyId = msg.reply_to_message?.message_id;
+  if (replyId) {
+    const sub = await findOwnBySource(env, msg.from.id, replyId);
+    return { sub, content: argText, viaReply: true };
+  }
+  const m = /^#?(\d+)(?:\s+([\s\S]*))?$/.exec(argText);
+  if (!m) return { sub: null, content: argText, viaReply: false };
+  const sub = await freshSub(env, Number(m[1]));
+  return { sub: sub && sub.user_id === msg.from.id ? sub : null,
+    content: (m[2] || '').trim(), viaReply: false, id: Number(m[1]) };
+}
+async function handleEditCommand(env, msg, text) {
+  const chatId = msg.chat.id;
+  const { sub, content, viaReply } = await resolveOwnTarget(env, msg, cmdArg(text, 'edit'));
+  if (!sub) return send(env, chatId, viaReply
+    ? '没找到这条对应的投稿。回复你投给这个 bot 的原消息发 /edit，或者用 /edit 编号 新内容。'
+    : '用法：回复你的投稿发 /edit 新内容，或者 /edit 编号 新内容。只发 /edit 是看预览。编号发 /my 查。');
+  if (!content) return send(env, chatId, subPreview(sub));
+  const blocked = editBlockReason(sub);
+  if (blocked) return send(env, chatId, blocked);
+  if (content.length > 3500) return send(env, chatId, '太长了，控制在 3500 字内。');
+  if (!mediaList(sub).length && content.length < 10) return send(env, chatId, '太短了，写清一点再改。');
+  const r = await applySubmitterEdit(env, sub, { text: content, media: null, sourceMessageId: sub.source_message_id });
+  if (!r.ok) return send(env, chatId, r.error);
+  await notifyAdminsUpdated(env, r.fresh);
+  return send(env, chatId, '改好了。\n\n' + subPreview(r.fresh));
+}
+async function handleMsgCommand(env, msg, text) {
+  const chatId = msg.chat.id, userId = msg.from.id;
+  const { sub, content, viaReply } = await resolveOwnTarget(env, msg, cmdArg(text, 'msg'));
+  if (!sub) return send(env, chatId, viaReply
+    ? '没找到这条对应的投稿。回复你投给这个 bot 的原消息发 /msg 内容，或者用 /msg 编号 内容。'
+    : '用法：回复你的投稿发 /msg 内容，或者 /msg 编号 内容。只能给自己的投稿留言。');
+  if (!content) return send(env, chatId, `想跟审核员说什么？发 /msg ${sub.id} 内容。`);
+  if (content.length > 1000) return send(env, chatId, '留言太长了，控制在 1000 字内。');
+  const recent = await env.DB.prepare(
+    'SELECT COUNT(*) c FROM message_log WHERE user_id=? AND created_at>?')
+    .bind(userId, now() - 3600).first();
+  if ((recent?.c || 0) >= 5) return send(env, chatId, '留言太频繁了，一小时最多 5 条，稍后再发。');
+  const tenant = sub.tenant_id ? await getTenant(env, sub.tenant_id) : await legacyTenant(env);
+  const admins = tenant ? await tenantAdminIds(env, tenant) : [];
+  if (!admins.length) return send(env, chatId, '没找到这个频道的管理员，留言没发出去，稍后再试。');
+  const where = sub.tenant_title || (sub.tenant_username ? '@' + sub.tenant_username : sub.channel_id || '');
+  const note = `投稿 #${sub.id} 留言 · 投到 ${where} · ${STATUS_LABEL[sub.status] || sub.status}\n` +
+    `投稿人：${msg.from.username ? '@' + msg.from.username : userId}\n\n${content}\n\n` +
+    '这条留言没有回复通道，直接回复不会转给投稿人。';
+  let delivered = 0;
+  for (const oid of admins) { const j = await send(env, oid, note); if (j.ok) delivered++; }
+  if (!delivered) return send(env, chatId, '留言没发出去，稍后再试。');
+  await env.DB.prepare('INSERT INTO message_log(user_id,submission_id,tenant_id,created_at) VALUES(?,?,?,?)')
+    .bind(userId, sub.id, sub.tenant_id || null, now()).run();
+  return send(env, chatId, `已转给 ${where} 的管理员，投稿 #${sub.id}。`);
+}
+async function handleMeCommand(env, chatId, userId) {
+  const row = await env.DB.prepare(`SELECT COUNT(*) total,
+    SUM(status='pending') pending, SUM(status='published') published,
+    SUM(status='rejected') rejected, SUM(status='withdrawn') withdrawn,
+    SUM(status='scheduled') scheduled
+    FROM submissions WHERE user_id=?`).bind(userId).first();
+  if (!row?.total) return send(env, chatId, '你还没投过稿。直接发内容就能投稿。');
+  const { results } = await env.DB.prepare(
+    `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? ORDER BY s.id DESC LIMIT 3`)
+    .bind(userId).all();
+  const lines = ['我的投稿统计',
+    `总投稿 ${row.total} · 待审 ${row.pending || 0} · 已发布 ${row.published || 0} · 未选中 ${row.rejected || 0} · 已撤回 ${row.withdrawn || 0}` +
+    (row.scheduled ? ` · 已排期 ${row.scheduled}` : ''),
+    '', '最近 3 条：'];
+  for (const r of results) {
+    const where = r.tenant_title || (r.tenant_username ? '@' + r.tenant_username : r.channel_id || '');
+    const preview = String(r.edited_text || r.text || '').replace(/\s+/g, ' ').slice(0, 40);
+    lines.push(`#${r.id} ${STATUS_LABEL[r.status] || r.status} · ${where} · ${fmtTime(r.created_at)}` +
+      (preview ? `\n  ${preview}` : ''));
+  }
+  lines.push('', '/my 看最近 10 条，回复投稿发 /edit 改稿，/msg 编号 内容 给审核员留言。');
+  return send(env, chatId, lines.join('\n'));
+}
+
 async function handleCallback(env, cq) {
   const rm = /^(pub|sch|rej|ban):(\d+)$/.exec(cq.data || '');
   const rjm = /^rj:(\d+):(\d+)$/.exec(cq.data || '');
@@ -655,10 +844,7 @@ async function targetTenant(env, userId) {
 
 async function handleMessage(env, msg, base) {
   const chatId = msg.chat.id, userId = msg.from.id;
-  const media = msg.photo ? { type:'photo', file_id: msg.photo[msg.photo.length-1].file_id }
-    : msg.video ? { type:'video', file_id: msg.video.file_id }
-    : msg.animation ? { type:'animation', file_id: msg.animation.file_id }
-    : msg.document ? { type:'document', file_id: msg.document.file_id } : null;
+  const media = extractMedia(msg);
   const text = (msg.text || msg.caption || '').trim();
   if (msg.chat.type !== 'private') return;
   // Commands first: strip @botname suffix and arguments, never treat as submission.
@@ -673,10 +859,10 @@ async function handleMessage(env, msg, base) {
       await setUserTarget(env, userId, tenant.id);
       if (isLegacy(env, tenant)) return send(env, chatId,
         '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。' +
-        guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。');
+        guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。');
       return send(env, chatId,
         `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。` +
-        guideBlock(env, tenant) + '\n/my 查状态，/withdraw 编号 撤回。');
+        guideBlock(env, tenant) + '\n/my 查状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。');
     }
     const tenant = await targetTenant(env, userId);
     const legacy = await legacyTenant(env);
@@ -694,7 +880,7 @@ async function handleMessage(env, msg, base) {
       ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。想换目标点下面。`
       : '直接发内容，默认投到主频道：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。选中了会在频道公开体检，只拆正经工具。';
     return tg(env, 'sendMessage', { chat_id: chatId,
-      text: where + guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
+      text: where + guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
       link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
   }
   if (cmd === '/mychannels' || cmd === '/mychannel') return sendMyChannels(env, chatId, userId);
@@ -706,6 +892,9 @@ async function handleMessage(env, msg, base) {
     return handleTemplateCommand(env, chatId, userId, kind,
       text.slice(templateCmd[0].length), name.startsWith('clear'));
   }
+  if (cmd === '/edit') return handleEditCommand(env, msg, text);
+  if (cmd === '/msg') return handleMsgCommand(env, msg, text);
+  if (cmd === '/me') return handleMeCommand(env, chatId, userId);
   if (cmd === '/my') {
     const { results } = await env.DB.prepare(
       `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.user_id=? ORDER BY s.id DESC LIMIT 10`)
@@ -736,7 +925,7 @@ async function handleMessage(env, msg, base) {
     await env.DB.prepare("UPDATE submissions SET status='withdrawn',scheduled_at=NULL,reviewed_at=? WHERE id=?").bind(now(),id).run();
     return send(env,chatId,`编号 #${id} 已撤回。`); }
   if (cmd.startsWith('/')) return send(env, chatId,
-    '可用命令：/start 投稿说明，/my 查投稿状态，/withdraw 编号 撤回投稿，/mychannels 我的频道投稿链接，/connect @频道 接入频道，/review 审核待审，/history 记录，/stats 统计，/setguide 投稿格式提醒，/setfooter 发布页脚模板。');
+    '可用命令：/start 投稿说明，/my 查投稿状态，/me 我的投稿统计，/edit 改待审投稿，/msg 给审核员留言，/withdraw 编号 撤回投稿，/mychannels 我的频道投稿链接，/connect @频道 接入频道，/review 审核待审，/history 记录，/stats 统计，/setguide 投稿格式提醒，/setfooter 发布页脚模板。');
   const tenant = await targetTenant(env, userId);
   if (!tenant || !tenant.active) {
     const legacy = await legacyTenant(env);
@@ -769,7 +958,7 @@ async function handleMessage(env, msg, base) {
   if (banned) return;
   if (media && msg.media_group_id) {
     const exist=await env.DB.prepare("SELECT * FROM submissions WHERE user_id=? AND tenant_id=? AND media_group_id=? AND status='pending'").bind(userId,tenant.id,msg.media_group_id).first();
-    if(exist){const arr=mediaList(exist); if(arr.length<10){arr.push(media);
+    if(exist){const arr=mediaList(exist); if(arr.length<10){arr.push({...media,source_message_id:msg.message_id});
       await env.DB.prepare('UPDATE submissions SET media_json=?,text=CASE WHEN text=? THEN ? ELSE text END,tags=CASE WHEN tags IS NULL OR tags=? THEN ? ELSE tags END WHERE id=?').bind(JSON.stringify(arr),'',text,'',extractTags(text)||null,exist.id).run();}
       return;}
   }
@@ -777,17 +966,17 @@ async function handleMessage(env, msg, base) {
   const hour = await env.DB.prepare('SELECT COUNT(*) c FROM submissions WHERE user_id=? AND created_at>?').bind(userId, now() - 3600).first();
   const day = await env.DB.prepare('SELECT COUNT(*) c FROM submissions WHERE user_id=? AND created_at>?').bind(userId, now() - 86400).first();
   if (hour.c >= 3 || day.c >= 10) return send(env, chatId, '投稿太频繁了，稍后再试。');
-  const fp = await sha256Hex((media?media.file_id+'|':'') + text.toLowerCase().replace(/\s+/g, ' '));
+  const fp = await fingerprintFor(text, media ? [media] : []);
   const dup = await env.DB.prepare('SELECT id FROM submissions WHERE tenant_id=? AND fingerprint=? AND created_at>?').bind(tenant.id, fp, now() - 7 * 86400).first();
   if (dup) return send(env, chatId, '这条投过了，重复投稿已拦截。');
   const r = await env.DB.prepare(
-    'INSERT INTO submissions(tenant_id,channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
-    .bind(tenant.id, tenant.chat_id, userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([media]):null, msg.media_group_id||null, fp, 'pending', now()).run();
+    'INSERT INTO submissions(tenant_id,channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,source_message_id,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(tenant.id, tenant.chat_id, userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([{...media,source_message_id:msg.message_id}]):null, msg.media_group_id||null, msg.message_id, fp, 'pending', now()).run();
   const sid=r.meta.last_row_id;
   const kb=[];
   kb.push([{text:'署名发布',callback_data:`sign:${sid}`},{text:'匿名发布',callback_data:`anon:${sid}`}]);
   kb.push([{text:'撤回投稿',callback_data:`withdraw:${sid}`}]);
-  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}，投到「${tenantLabel(tenant)}」${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。发布时署名还是匿名？`,
+  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}，投到「${tenantLabel(tenant)}」${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。待审时直接编辑你刚发的那条就能改稿。发布时署名还是匿名？`,
     reply_markup:{inline_keyboard:kb}});
   const fresh = await env.DB.prepare(`SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.id=?`).bind(sid).first();
   if (fresh) for (const oid of await tenantAdminIds(env, tenant)) await sendReviewCard(env, oid, fresh);
@@ -1097,7 +1286,7 @@ export default {
         return Response.json({ ok: false, error: 'forbidden' }, { status: 403 });
       if (!env.BOT_TOKEN) return Response.json({ ok: false, error: 'BOT_TOKEN missing' }, { status: 500 });
       const base = url.origin;
-      const webhook = await tg(env, 'setWebhook', { url: `${base}/webhook`, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message','callback_query','my_chat_member'] });
+      const webhook = await tg(env, 'setWebhook', { url: `${base}/webhook`, secret_token: env.WEBHOOK_SECRET, allowed_updates: ['message','edited_message','callback_query','my_chat_member'] });
       // Default menu/commands are for submitters; the review Mini App and
       // admin commands are scoped to owner chats only.
       const menu = await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } });
@@ -1107,6 +1296,9 @@ export default {
         { command: 'start', description: '投稿说明' },
         { command: 'help', description: '投稿说明' },
         { command: 'my', description: '查我的投稿状态' },
+        { command: 'me', description: '我的投稿统计' },
+        { command: 'edit', description: '改待审投稿（/edit 编号 新内容）' },
+        { command: 'msg', description: '给审核员留言（/msg 编号 内容）' },
         { command: 'withdraw', description: '撤回投稿（/withdraw 编号）' },
         { command: 'mychannels', description: '我的频道和投稿链接（频道主）' },
         { command: 'connect', description: '接入我的频道（/connect @频道）' },
@@ -1153,6 +1345,7 @@ export default {
       await ensureSchema(env);
       if (update?.my_chat_member) await handleMyChatMember(env, update.my_chat_member);
       if (update?.message) await handleMessage(env, update.message, url.origin);
+      if (update?.edited_message) await handleEditedMessage(env, update.edited_message);
       if (update?.callback_query) await handleCallback(env, update.callback_query);
       return new Response('ok');
     }
