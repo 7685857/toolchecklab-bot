@@ -970,13 +970,13 @@ async function handleMessage(env, msg, base) {
   const dup = await env.DB.prepare('SELECT id FROM submissions WHERE tenant_id=? AND fingerprint=? AND created_at>?').bind(tenant.id, fp, now() - 7 * 86400).first();
   if (dup) return send(env, chatId, '这条投过了，重复投稿已拦截。');
   const r = await env.DB.prepare(
-    'INSERT INTO submissions(tenant_id,channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,source_message_id,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-    .bind(tenant.id, tenant.chat_id, userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([{...media,source_message_id:msg.message_id}]):null, msg.media_group_id||null, msg.message_id, fp, 'pending', now()).run();
+    'INSERT INTO submissions(tenant_id,channel_id,user_id,username,text,tags,media_type,media_file_id,media_json,media_group_id,source_message_id,anonymous,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(tenant.id, tenant.chat_id, userId, msg.from.username || null, text, extractTags(text)||null, media?.type||null, media?.file_id||null, media?JSON.stringify([{...media,source_message_id:msg.message_id}]):null, msg.media_group_id||null, msg.message_id, 1, fp, 'pending', now()).run();
   const sid=r.meta.last_row_id;
   const kb=[];
-  kb.push([{text:'署名发布',callback_data:`sign:${sid}`},{text:'匿名发布',callback_data:`anon:${sid}`}]);
+  kb.push([{text:'署名发布',callback_data:`sign:${sid}`},{text:'✓ 匿名发布',callback_data:`anon:${sid}`}]);
   kb.push([{text:'撤回投稿',callback_data:`withdraw:${sid}`}]);
-  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}，投到「${tenantLabel(tenant)}」${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。待审时直接编辑你刚发的那条就能改稿。发布时署名还是匿名？`,
+  await tg(env,'sendMessage',{chat_id:chatId,text:`收到，编号 #${sid}，投到「${tenantLabel(tenant)}」${media?'（含'+({photo:'图片',video:'视频',document:'文件',animation:'动图'}[media.type]||'媒体')+'）':''}，审核结果会通知你，发 /my 可查状态。待审时直接编辑你刚发的那条就能改稿。默认匿名发布，处理前可改选。`,
     reply_markup:{inline_keyboard:kb}});
   const fresh = await env.DB.prepare(`SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.id=?`).bind(sid).first();
   if (fresh) for (const oid of await tenantAdminIds(env, tenant)) await sendReviewCard(env, oid, fresh);

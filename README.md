@@ -49,7 +49,7 @@ flowchart LR
     E -->|result notice| A
 ```
 
-1. A reader opens the channel's submission link and sends a post, signed or anonymous.
+1. A reader opens the channel's submission link and sends a post, anonymous by default (signed is one tap away).
 2. The submission lands in a D1 queue; the channel's admins get a review card in their private chat with the bot.
 3. An admin publishes now, schedules, rejects with a reason, or blacklists the submitter.
 4. The submitter is notified either way, and can check status with `/my`, edit a pending submission by editing the original message (or `/edit`), message the reviewers with `/msg`, see their own counts with `/me`, or withdraw before publishing.
@@ -62,7 +62,7 @@ Review happens in chat, not a web page — no Mini App needs to load. A Mini App
 |---|---|
 | Multi-tenant | Any channel can connect by adding the bot as admin; per-channel submission links, queues, blacklists and stats |
 | Submissions | Text, photos, videos, files, GIFs; multi-photo albums merged into one submission; media stored by `file_id`, never re-hosted |
-| Identity | Signed or anonymous posting, changeable until the post is processed |
+| Identity | Anonymous by default, signed optional, changeable until the post is processed |
 | Review | Inline-button review cards in admin DMs; `/review` lists what's pending, `/history` shows processed records, `/stats` shows counts and approval rate |
 | Scheduling | Publish now or 1 hour out from the card; cron sweep publishes what's due |
 | Feedback | `/my` shows your latest 10 submissions with status and rejection reason; rejections carry a reason back to the submitter |

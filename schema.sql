@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   channel_id TEXT NOT NULL DEFAULT '@yourchannel',
   user_id INTEGER NOT NULL, username TEXT, text TEXT NOT NULL DEFAULT '', edited_text TEXT,
   media_type TEXT, media_file_id TEXT, media_json TEXT, media_group_id TEXT,
-  anonymous INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL,
+  anonymous INTEGER NOT NULL DEFAULT 1, fingerprint TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','scheduled','published','failed','cancelled','withdrawn')),
   scheduled_at INTEGER, published_at INTEGER, message_id INTEGER,
   publish_error TEXT, retry_count INTEGER NOT NULL DEFAULT 0,
