@@ -25,8 +25,8 @@ Running in production for [工具体检站 @toolchecklab](https://t.me/toolcheck
 
 The hosted bot serves any channel. No server, no setup on your side:
 
-1. Add [@toolchecklab_bot](https://t.me/toolchecklab_bot) to your channel as an admin with post permission.
-2. DM the bot `/mychannels` to get your channel's submission link (`t.me/toolchecklab_bot?start=t<id>`). If it doesn't show up, send `/connect @yourchannel`.
+1. DM [@toolchecklab_bot](https://t.me/toolchecklab_bot), tap "用在我自己的频道" and pick your channel — the bot is added as admin with post permission only.
+2. The bot DMs you your channel's submission link (`t.me/toolchecklab_bot?start=t<id>`); sending content to the bot right away test-submits to your own channel. No link received? Send `/mychannels`, or `/connect @yourchannel`.
 3. Put the link in your channel description or pinned post. Readers submit through it; review cards land in the channel admins' private chats — publish, schedule 1 hour out, reject with a reason, or blacklist, all by button.
 4. `/review`, `/history`, `/stats`, `/scheduled`, `/banned` only ever show your own channel. Review rights follow channel admins in real time.
 5. Remove the bot or demote it and submissions pause automatically; add it back as admin and they resume.

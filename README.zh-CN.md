@@ -25,8 +25,8 @@
 
 托管的这个 bot 任何频道都能用，不用自己搭：
 
-1. 把 [@toolchecklab_bot](https://t.me/toolchecklab_bot) 拉进你的频道，设为管理员，给发帖权限。
-2. 私聊 bot 发 `/mychannels`，拿到你频道的专属投稿链接（`t.me/toolchecklab_bot?start=t编号`）。没显示就发 `/connect @你的频道用户名`。
+1. 私聊 [@toolchecklab_bot](https://t.me/toolchecklab_bot)，点「用在我自己的频道」选你的频道，bot 以管理员加入，只要发帖权限。
+2. bot 会私聊你专属投稿链接（`t.me/toolchecklab_bot?start=t编号`）；直接发内容就是测试投到自己频道。没收到链接，发 `/mychannels`，或 `/connect @你的频道用户名`。
 3. 链接放频道简介或置顶。读者点进来投稿，审核卡推到频道管理员私聊，点按钮发布、1 小时后发、带理由拒绝或拉黑。
 4. `/review`、`/history`、`/stats`、`/scheduled`、`/banned` 只看自己频道。审核权跟频道管理员走，增删管理员自动生效。
 5. bot 被移出频道或降权，投稿自动暂停；重新加回管理员自动恢复。

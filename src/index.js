@@ -39,11 +39,18 @@ const channels = env => {
 };
 // Multi-tenant: anyone can add this bot as a channel admin and use it for
 // their own channel. Each channel is a tenant; submissions, bans, review
-// rights and stats are scoped per tenant. Your home channel (CHANNEL_ID)
+// rights and stats are scoped per tenant. The home channel (@yourchannel)
 // is tenant 1 and keeps its original behaviour.
 const botUsername = env => env.BOT_USERNAME || 'your_submit_bot';
 const submitLink = (env, tenant) => `https://t.me/${botUsername(env)}?start=t${tenant.id}`;
+// One tap: pick a channel and add this bot as admin with only Post Messages.
+const addChannelLink = env => `https://t.me/${botUsername(env)}?startchannel&admin=post_messages`;
 const tenantLabel = t => t ? (t.title || (t.username ? '@' + t.username : t.chat_id)) : '';
+async function setUserTarget(env, userId, tenantId) {
+  if (!userId || !tenantId) return;
+  await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
+    .bind(userId, tenantId, now()).run();
+}
 
 let schemaReady = null;
 function ensureSchema(env) {
@@ -215,8 +222,6 @@ async function publish(env, sub) {
   return { ok:false, error:err };
 }
 
-// In-chat review: workers.dev is unreachable for the owner, so review
-// happens with inline buttons in the bot chat instead of the Mini App.
 function reviewButtons(sub) {
   if (sub.status === 'failed')
     return { inline_keyboard: [[
@@ -250,10 +255,13 @@ async function sendReviewCard(env, chatId, sub) {
   return tg(env, 'sendMessage', { chat_id: chatId, text, link_preview_options: NO_PREVIEW,
     reply_markup: reviewButtons(sub) });
 }
-const NO_CHANNEL_MSG = '你还没有接入频道。\n把这个 bot 拉进你的频道、设为管理员（给发帖权限），再回来发 /mychannels，就能拿到投稿链接。\n已经拉了但没显示，发 /connect @你的频道用户名。';
+const NO_CHANNEL_MSG = '你还没有接入频道。\n点下面选你的频道，把 bot 加为管理员（只要发帖权限），加好我会私聊你投稿链接。\n已经加了但没显示，发 /connect @你的频道用户名。';
+const sendNoChannel = (env, chatId) => tg(env, 'sendMessage', { chat_id: chatId, text: NO_CHANNEL_MSG,
+  link_preview_options: NO_PREVIEW,
+  reply_markup: { inline_keyboard: [[{ text: '选我的频道，添加 bot', url: addChannelLink(env) }]] } });
 async function sendReviewList(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const ids = tenants.map(t => t.id);
   const { results } = await env.DB.prepare(
     `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.status IN ('pending','failed') AND s.tenant_id IN (${ids.map(() => '?').join(',')})
@@ -284,7 +292,7 @@ function subRecordLine(r) {
 }
 async function sendHistory(env, chatId, userId, arg) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const ids = tenants.map(t => t.id);
   const limit = Math.min(20, Math.max(1, Number(arg) || 10));
   const { results } = await env.DB.prepare(
@@ -299,7 +307,7 @@ async function sendHistory(env, chatId, userId, arg) {
 }
 async function sendScheduled(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const ids = tenants.map(t => t.id);
   const { results } = await env.DB.prepare(
     `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.status='scheduled' AND s.tenant_id IN (${ids.map(() => '?').join(',')})
@@ -309,7 +317,7 @@ async function sendScheduled(env, chatId, userId) {
 }
 async function sendBanned(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const ids = tenants.map(t => t.id);
   const { results } = await env.DB.prepare(
     `SELECT b.user_id,b.banned_at,t.title tenant_title,t.username tenant_username
@@ -322,7 +330,7 @@ async function sendBanned(env, chatId, userId) {
 }
 async function sendStats(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const ids = tenants.map(t => t.id), ph = ids.map(() => '?').join(',');
   const row = await env.DB.prepare(`SELECT COUNT(*) total, COUNT(DISTINCT user_id) users,
     SUM(status='pending') pending, SUM(status='published') published, SUM(status='rejected') rejected,
@@ -450,14 +458,16 @@ async function handleCallback(env, cq) {
     const tenant=await getTenant(env, Number(tm[1]));
     if(!tenant || !tenant.active)
       return tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'这个频道还没接入',show_alert:true});
-    await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
-      .bind(cq.from.id, tenant.id, now()).run();
+    await setUserTarget(env, cq.from.id, tenant.id);
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'投稿到 '+tenantLabel(tenant)});
     return send(env, cq.from.id, `好，接下来你的投稿发到「${tenantLabel(tenant)}」，由该频道管理员审核。直接发内容就行。`);
   }
   if (cq.data === 'howto') {
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
-    return send(env, cq.from.id, '用在你自己的频道，三步：\n1. 把 @'+botUsername(env)+' 拉进你的频道，设为管理员，给发帖权限。\n2. 回这里发 /mychannels，拿到你频道的专属投稿链接。\n3. 把链接放进频道简介或置顶，读者点进来投稿，你在这里点按钮审核。\n已经拉了但 /mychannels 没显示，发 /connect @你的频道用户名。');
+    return tg(env, 'sendMessage', { chat_id: cq.from.id,
+      text: '用在你自己的频道：\n1. 点下面选你的频道，把 bot 加为管理员，只要发帖权限。\n2. 加好我会私聊你专属投稿链接，放进频道简介或置顶。\n3. 读者点链接投稿，你在这里点按钮审核。\n已经加了但没收到链接，发 /connect @你的频道用户名。',
+      link_preview_options: NO_PREVIEW,
+      reply_markup: { inline_keyboard: [[{ text: '选我的频道，添加 bot', url: addChannelLink(env) }]] } });
   }
   const m=/^(sign|anon):(\d+)$/.exec(cq.data||'');
   if(!m) return tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
@@ -493,8 +503,17 @@ function tenantWelcome(env, tenant) {
   return `频道「${tenantLabel(tenant)}」已接入投稿。\n\n` +
     `你的专属投稿链接：\n${submitLink(env, tenant)}\n` +
     `把这个链接放进频道简介或置顶，读者点进来发内容，就会到你这里审核。\n\n` +
+    `你现在直接发内容，就是测试投到自己频道。想投主频道，发 /start 切换。\n` +
     `审核：有新投稿我会把审核卡发到这个私聊，点按钮发布或拒绝。也可以随时发 /review 看待审，/history 看记录，/stats 看统计。\n` +
     `注意：bot 必须是频道管理员并有发帖权限，被移出或降权后投稿会暂停。`;
+}
+async function sendTenantWelcome(env, userId, tenant) {
+  // The person who just connected a channel tests by sending content here;
+  // default their target to their own channel, not the home channel.
+  await setUserTarget(env, userId, tenant.id);
+  return tg(env, 'sendMessage', { chat_id: userId, text: tenantWelcome(env, tenant),
+    link_preview_options: NO_PREVIEW,
+    reply_markup: { inline_keyboard: [[{ text: `测试投稿到「${tenantLabel(tenant)}」`, callback_data: `target:${tenant.id}` }]] } });
 }
 async function handleMyChatMember(env, upd) {
   const chat = upd.chat;
@@ -503,7 +522,7 @@ async function handleMyChatMember(env, upd) {
   if (status === 'administrator') {
     const tenant = await upsertTenant(env, chat, upd.from?.id);
     if (upd.from?.id && !upd.from.is_bot && tenant && !isLegacy(env, tenant))
-      await send(env, upd.from.id, tenantWelcome(env, tenant));
+      await sendTenantWelcome(env, upd.from.id, tenant);
     return;
   }
   if (['left', 'kicked', 'member', 'restricted'].includes(status)) {
@@ -513,7 +532,7 @@ async function handleMyChatMember(env, upd) {
 }
 async function sendMyChannels(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
-  if (!tenants.length) return send(env, chatId, NO_CHANNEL_MSG);
+  if (!tenants.length) return sendNoChannel(env, chatId);
   const lines = ['你接入的频道：'];
   for (const t of tenants) {
     const pending = await env.DB.prepare(
@@ -523,7 +542,10 @@ async function sendMyChannels(env, chatId, userId) {
       `投稿链接：${submitLink(env, t)}`);
   }
   lines.push('', '/review 审核待审 · /history 记录 · /stats 统计');
-  return send(env, chatId, lines.join('\n'));
+  return tg(env, 'sendMessage', { chat_id: chatId, text: lines.join('\n'),
+    link_preview_options: NO_PREVIEW,
+    reply_markup: { inline_keyboard: tenants.map(t =>
+      [{ text: `测试投稿到「${tenantLabel(t)}」`, callback_data: `target:${t.id}` }]) } });
 }
 async function connectChannel(env, chatId, userId, arg) {
   const raw = String(arg || '').trim()
@@ -544,7 +566,7 @@ async function connectChannel(env, chatId, userId, arg) {
   if (!member.ok || !['creator', 'administrator'].includes(member.result.status))
     return send(env, chatId, '你不是这个频道的管理员，不能接入。');
   const tenant = await upsertTenant(env, chat.result, userId);
-  return send(env, chatId, tenantWelcome(env, tenant));
+  return sendTenantWelcome(env, userId, tenant);
 }
 async function targetTenant(env, userId) {
   const pref = await env.DB.prepare('SELECT tenant_id FROM user_prefs WHERE user_id=?')
@@ -573,22 +595,29 @@ async function handleMessage(env, msg, base) {
       const tenant = await getTenant(env, Number(tm[1]));
       if (!tenant || !tenant.active)
         return send(env, chatId, '这个频道还没接入投稿，或者 bot 已被移出频道。');
-      await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
-        .bind(userId, tenant.id, now()).run();
+      await setUserTarget(env, userId, tenant.id);
+      if (isLegacy(env, tenant)) return send(env, chatId,
+        '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。\n/my 查我的投稿状态，/withdraw 编号 撤回。');
       return send(env, chatId,
         `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。\n/my 查状态，/withdraw 编号 撤回。`);
     }
     const tenant = await targetTenant(env, userId);
     const legacy = await legacyTenant(env);
+    const mine = (await userTenants(env, userId)).filter(t => !isLegacy(env, t));
     const rows = [];
     if (legacy && tenant?.id !== legacy.id)
       rows.push([{ text: '投稿到主频道', callback_data: `target:${legacy.id}` }]);
+    for (const t of mine)
+      if (t.id !== tenant?.id)
+        rows.push([{ text: `投稿到「${tenantLabel(t)}」`, callback_data: `target:${t.id}` }]);
+    if (legacy && tenant?.id === legacy.id && !mine.length)
+      rows.push([{ text: '投稿给主频道', callback_data: `target:${legacy.id}` }]);
     rows.push([{ text: '用在我自己的频道', callback_data: 'howto' }]);
     const where = tenant && !isLegacy(env, tenant)
-      ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。`
-      : '直接发你要投稿的内容，文字、图片、视频、文件都可以，正文里带 #标签 会自动记下。投稿由频道管理员审核。';
+      ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。想换目标点下面。`
+      : '直接发内容，默认投到主频道：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。选中了会在频道公开体检，只拆正经工具。';
     return tg(env, 'sendMessage', { chat_id: chatId,
-      text: where + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n频道主想用这个 bot 收投稿：把 bot 拉进你的频道设管理员，再发 /mychannels 拿专属投稿链接。',
+      text: where + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
       link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
   }
   if (cmd === '/mychannels' || cmd === '/mychannel') return sendMyChannels(env, chatId, userId);
@@ -631,8 +660,25 @@ async function handleMessage(env, msg, base) {
       text: '你上次投稿的频道已经断开接入，这条没有投出去。点下面改投主频道，或从目标频道的投稿链接重新进来。',
       reply_markup: legacy ? { inline_keyboard: [[{ text: '投稿到主频道', callback_data: `target:${legacy.id}` }]] } : undefined });
   }
+  // A channel owner who connected their own channel but never picked a
+  // target would silently land in the home queue. Ask first, keep nothing.
+  const pref = await env.DB.prepare('SELECT tenant_id FROM user_prefs WHERE user_id=?')
+    .bind(userId).first();
+  if (!pref?.tenant_id) {
+    const mine = (await userTenants(env, userId)).filter(t => !isLegacy(env, t));
+    if (mine.length) {
+      const legacy = await legacyTenant(env);
+      const rows = mine.map(t =>
+        [{ text: `投到「${tenantLabel(t)}」`, callback_data: `target:${t.id}` }]);
+      if (legacy) rows.push([{ text: '投到主频道', callback_data: `target:${legacy.id}` }]);
+      return tg(env, 'sendMessage', { chat_id: chatId,
+        text: '这条还没投出去。你接了自己的频道，先选投到哪，选好再把内容发一次。',
+        link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
+    }
+  }
   if (!media && (!text || text.length < 10)) return send(env, chatId,
-    `太短了。发你要投到「${tenantLabel(tenant)}」的内容，文字、图片、视频、文件都可以。`);
+    isLegacy(env, tenant) ? '太短了。发工具链接 + 卖给谁 + 现在收不收费。也可以发图片/视频/文件并配说明。'
+      : `太短了。发你要投到「${tenantLabel(tenant)}」的内容，文字、图片、视频、文件都可以。`);
   if (text.length > 3500) return send(env, chatId, '太长了，控制在 3500 字内。');
   const banned = await env.DB.prepare('SELECT user_id FROM banned_users WHERE tenant_id=? AND user_id=?')
     .bind(tenant.id, userId).first();
@@ -991,7 +1037,7 @@ export default {
           { command: 'scheduled', description: '排期列表（管理员）' },
           { command: 'banned', description: '黑名单（管理员）' },
         ] });
-      await tg(env, 'setMyDescription', { description: '频道投稿审核 bot。读者从你的专属链接投稿，你在私聊点按钮审核发布，不用部署、不用服务器。把 bot 拉进你的频道设为管理员，再发 /mychannels 拿投稿链接。' });
+      await tg(env, 'setMyDescription', { description: '频道投稿审核 bot。读者从你的专属链接投稿，你在私聊点按钮审核发布，不用部署、不用服务器。把 bot 拉进你的频道设为管理员，再发 /mychannels 拿投稿链接。也可以给主频道 @yourchannel 投稿：工具链接 + 卖给谁 + 现在收不收费。' });
       await tg(env, 'setMyShortDescription', { short_description: '拉进频道就能收投稿，私聊点按钮审核。' });
       const info = await tg(env, 'getWebhookInfo', {});
       const chat = await tg(env, 'getChat', { chat_id: env.CHANNEL_ID || '@yourchannel' });
