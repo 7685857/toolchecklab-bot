@@ -74,7 +74,7 @@ Review happens in chat, not a web page — no Mini App needs to load. A Mini App
 | Reliability | Publish failures notify admins by DM and can be retried from `/review`; HTTP 429 backs off using `retry_after` |
 | Stats | Subscriber-count snapshots per channel, approval rate, top tags |
 | Templates | Per-channel submission guide (`/setguide`) shown at the submission entrance, and per-channel footer (`/setfooter`) appended on publish |
-| Home channel | Default footer (`FOOTER_TEXT`, overridable per channel), default link button, optional review-group alerts, Mini App review page |
+| Home channel | Default footer (`FOOTER_TEXT`, overridable per channel), optional review-group alerts, Mini App review page |
 
 Not included: view counts. The Bot API does not expose them, so only subscriber counts are tracked.
 
@@ -120,7 +120,6 @@ Copy `wrangler.toml.example` to `wrangler.toml`, fill in the `database_id` from 
 | `CHANNELS` | no | Extra channels for the Mini App filter |
 | `REVIEW_GROUP_ID` | no | Group notified about new home-channel submissions |
 | `FOOTER_TEXT` | no | Text appended to home-channel posts |
-| `BUTTON_TEXT` / `BUTTON_URL` | no | Default link button on home-channel posts |
 | `PUBLIC_BASE_URL` | no | Stable HTTPS origin (e.g. `https://app.example.com`); when set, owners and channel admins get a 审核 menu button opening the review Mini App at `/admin`. Empty = commands menu for everyone |
 
 **3. Set secrets and deploy**

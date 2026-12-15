@@ -74,7 +74,7 @@ flowchart LR
 | 可靠性 | 发布失败私聊通知管理员，`/review` 里能重试；429 按 `retry_after` 自动退避 |
 | 统计 | 每频道订阅数快照、通过率、常用标签 |
 | 模板 | 每频道投稿说明 `/setguide`（投稿入口先提醒格式）、每频道页脚 `/setfooter`（发布自动加底部） |
-| 主频道 | 默认页脚 `FOOTER_TEXT`（可被频道自定义覆盖）、每帖默认按钮、审核群通知、Mini App 审核页 |
+| 主频道 | 默认页脚 `FOOTER_TEXT`（可被频道自定义覆盖）、审核群通知、Mini App 审核页 |
 
 没做的：阅读量 Bot API 拿不到，只有订阅数。
 
@@ -120,7 +120,6 @@ wrangler d1 execute toolchecklab-bot --remote --file=schema.sql
 | `CHANNELS` | 否 | Mini App 筛选用的额外频道 |
 | `REVIEW_GROUP_ID` | 否 | 主频道新投稿同步通知的审核群 ID |
 | `FOOTER_TEXT` | 否 | 主频道每条发布自动附的页脚 |
-| `BUTTON_TEXT` / `BUTTON_URL` | 否 | 主频道每帖默认链接按钮 |
 | `PUBLIC_BASE_URL` | 否 | 稳定 HTTPS 地址（如 `https://app.example.com`）；设置后，管理员和频道主私聊菜单按钮变成「审核」，打开 `/admin` 审核页。留空则所有人都是命令菜单 |
 
 **3. 填 secret 并部署**

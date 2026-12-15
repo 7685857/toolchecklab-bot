@@ -178,16 +178,10 @@ function validButtonUrl(u){
   return /^https?:\/\/[^\s]+$/i.test(u) && u.length<=512 ? u : null;
 }
 function postButtons(env,sub,tenant){
-  const rows=[];
+  // Only an explicitly set custom button is attached; no default submit
+  // button (the footer text already carries the submission entry).
   const url=validButtonUrl(sub.button_url), text=String(sub.button_text||'').trim().slice(0,64);
-  if(url) rows.push([{text:text||'打开链接',url}]);
-  if(tenant && !isLegacy(env,tenant)){
-    rows.push([{text:'投稿',url:submitLink(env,tenant)}]);
-  } else {
-    const dUrl=validButtonUrl(env.BUTTON_URL), dText=String(env.BUTTON_TEXT||'').trim().slice(0,64);
-    if(dUrl && dUrl!==url) rows.push([{text:dText||'投稿',url:dUrl}]);
-  }
-  return rows.length?{inline_keyboard:rows}:undefined;
+  return url?{inline_keyboard:[[{text:text||'打开链接',url}]]}:undefined;
 }
 function publishText(env,sub,tenant){
   let t=(sub.edited_text||sub.text||'').trim();
