@@ -142,6 +142,16 @@ wrangler deploy
 
 > 国内打开 Mini App 建议绑自己的域名，`workers.dev` 不稳。聊天按钮审核不依赖它。
 
+## 来源参数
+
+链接带 `https://t.me/<你的bot>?start=<source>`，bot 会记下每个用户从哪来
+（`referral_events`：用户 ID、来源、时间，不记消息内容）。约定：
+`ch_<租户id>`（租户频道发布帖页脚，没设自定义页脚的租户自动带这一行）、
+`dir_<目录名>`、`gh_readme`、`channel`、`chat`，或任意短串
+（`A-Za-z0-9_-`，最长 64 字符）。`ch_<租户id>` 链接还会把该频道设为
+访客的默认投稿目标。owner 用 `/sources` 看近 30 天各来源启动数和新用户数。
+不发广播、不强制关注，/start 欢迎的入口按钮就是全部漏斗。
+
 ## 本地检查
 
 ```bash

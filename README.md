@@ -142,6 +142,18 @@ Schema migrations for existing databases run automatically on Worker startup.
 
 > If your admins open the Mini App from mainland China, bind your own domain — `workers.dev` is unreliable there. Chat-button review does not depend on it.
 
+## Referral sources
+
+Share links as `https://t.me/<your_bot>?start=<source>` and the bot records
+where each user came from (`referral_events`: user id, source, time; no
+message content). Convention: `ch_<tenantId>` (a tenant channel's
+published-post footer — tenants without a custom footer get this line
+automatically), `dir_<directory>`, `gh_readme`, `channel`, `chat`, or any
+short tag (`A-Za-z0-9_-`, max 64 chars). A `ch_<tenantId>` link also sets
+that channel as the visitor's default submission target. The owner reads
+the last 30 days by source with `/sources`. No broadcast, no forced follow:
+the entry buttons on the /start welcome are the whole funnel.
+
 ## Local check
 
 ```bash

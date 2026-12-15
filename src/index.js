@@ -50,6 +50,12 @@ const cleanTemplate = (v, max) => String(v || '').replace(/\r\n?/g, '\n').trim()
 const tenantGuide = tenant => cleanTemplate(tenant?.submit_guide, 1500);
 const tenantFooter = (env, tenant) => cleanTemplate(tenant?.footer_text, 500) ||
   (!tenant || isLegacy(env, tenant) ? cleanTemplate(env.FOOTER_TEXT, 500) : '');
+// External tenant without a custom footer gets one plain-text submission
+// entry line carrying its referral source (no button). A custom footer
+// replaces it entirely; the home channel keeps its own footer.
+const defaultFooterLine = (env, tenant) =>
+  tenant && tenant.id && !isLegacy(env, tenant) && !cleanTemplate(tenant.footer_text, 500)
+    ? `投稿：https://t.me/${botUsername(env)}?start=ch_${tenant.id}` : '';
 function guideBlock(env, tenant) {
   const guide = tenantGuide(tenant);
   return guide ? `\n\n投稿要求：\n${guide}` : '';
@@ -59,6 +65,33 @@ async function setUserTarget(env, userId, tenantId) {
   await env.DB.prepare('INSERT INTO user_prefs(user_id,tenant_id,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET tenant_id=excluded.tenant_id,updated_at=excluded.updated_at')
     .bind(userId, tenantId, now()).run();
 }
+
+// Referral sources: t.me/<bot>?start=<source>. Convention: ch_<tenantId>
+// (a tenant channel's published-post footer), dir_<directory>, gh_readme,
+// channel (home channel), chat (discussion group), or any short custom tag.
+// Telegram limits the start parameter to 64 chars of A-Za-z0-9_-; anything
+// else is treated as no source, never an error for the user.
+const validSource = v => /^[A-Za-z0-9_-]{1,64}$/.test(String(v || '')) ? String(v) : null;
+async function recordReferral(env, userId, source, tenantId) {
+  if (!userId || !source) return;
+  try {
+    const seen = await env.DB.prepare(
+      'SELECT 1 x FROM referral_events WHERE user_id=? LIMIT 1').bind(userId).first();
+    const submitted = seen ? null : await env.DB.prepare(
+      'SELECT 1 x FROM submissions WHERE user_id=? LIMIT 1').bind(userId).first();
+    await env.DB.prepare(
+      'INSERT INTO referral_events(user_id,source,tenant_id,is_new_user,created_at) VALUES(?,?,?,?,?)')
+      .bind(userId, source, tenantId || null, (!seen && !submitted) ? 1 : 0, now()).run();
+  } catch (e) { console.log('referral record failed', e?.message || e); }
+}
+// Unified entry buttons on every /start welcome. The add-to-channel entry
+// reuses the existing howto flow; no forced follow, no broadcast.
+const entryRows = env => [
+  [{ text: '频道 ' + (env.CHANNEL_ID || '@yourchannel'),
+     url: 'https://t.me/' + (env.CHANNEL_ID || '@yourchannel').replace(/^@/, '') },
+   { text: '投稿说明', callback_data: 'submitguide' }],
+  [{ text: '给我的频道接入投稿', callback_data: 'howto' }],
+];
 
 let schemaReady = null;
 function ensureSchema(env) {
@@ -80,6 +113,12 @@ function ensureSchema(env) {
       id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
       submission_id INTEGER, tenant_id INTEGER, created_at INTEGER NOT NULL)`).run();
     await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_msglog_user_time ON message_log(user_id, created_at)').run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS referral_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      source TEXT NOT NULL, tenant_id INTEGER,
+      is_new_user INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`).run();
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_ref_source_time ON referral_events(source, created_at)').run();
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_ref_user ON referral_events(user_id)').run();
     const cols = await env.DB.prepare('PRAGMA table_info(banned_users)').all();
     if (!(cols.results || []).some(c => c.name === 'tenant_id')) {
       await env.DB.prepare(`CREATE TABLE IF NOT EXISTS banned_users_new (
@@ -191,6 +230,10 @@ function publishText(env,sub,tenant){
   if(!sub.anonymous && sub.username) t+=`\n\n投稿：@${sub.username}`;
   const footer=tenantFooter(env,tenant);
   if(footer && !t.includes(footer)) t+=(t?'\n\n':'')+footer;
+  else {
+    const line=defaultFooterLine(env,tenant);
+    if(line && !t.includes(line)) t+=(t?'\n\n':'')+line;
+  }
   return t;
 }
 const mediaList=sub=>{try{const a=JSON.parse(sub.media_json||'[]');if(Array.isArray(a)&&a.length)return a}catch{} return sub.media_file_id?[{type:sub.media_type,file_id:sub.media_file_id}]:[]};
@@ -394,7 +437,7 @@ async function handleTemplateCommand(env, chatId, userId, kind, argText, clear =
     if (!clear && !String(argText || '').trim()) {
       const lines = tenants.map(t => {
         const value = cleanTemplate(t[spec.column], spec.max) ||
-          (kind === 'footer' ? tenantFooter(env, t) : '');
+          (kind === 'footer' ? (tenantFooter(env, t) || defaultFooterLine(env, t) + '（默认，未自定义）') : '');
         return `「${tenantLabel(t)}」${t.username ? ' @' + t.username : ' t' + t.id}\n${value || '（未设置）'}`;
       });
       return send(env, chatId, `${spec.label}：\n\n${lines.join('\n\n')}\n\n设置：${spec.usage}\n多个频道时在内容前加 @频道用户名。`);
@@ -413,7 +456,7 @@ async function handleTemplateCommand(env, chatId, userId, kind, argText, clear =
   const content = cleanTemplate(picked.content, spec.max + 1);
   if (!content) {
     const value = cleanTemplate(tenant[spec.column], spec.max) ||
-      (kind === 'footer' ? tenantFooter(env, tenant) : '');
+      (kind === 'footer' ? (tenantFooter(env, tenant) || defaultFooterLine(env, tenant) + '（默认，未自定义，/setfooter 可改）') : '');
     return send(env, chatId,
       `「${tenantLabel(tenant)}」当前${spec.label}：\n${value || '（未设置）'}\n\n设置方法：\n${spec.example}\n\n清除：/clear${kind}`);
   }
@@ -468,6 +511,27 @@ async function sendStats(env, chatId, userId) {
   if (tags.length) lines.push('标签 Top：' + tags.map(([t, c]) => `${t}×${c}`).join(' '));
   lines.push('', '/review 待审 · /history 记录 · /scheduled 排期 · /banned 黑名单');
   return send(env, chatId, lines.join('\n'));
+}
+
+// Owner-only referral stats: last 30 days by source. Other users get a
+// plain refusal, no data leaks.
+async function sendSources(env, chatId, userId) {
+  if (!owners(env).includes(userId)) return send(env, chatId, '仅管理员可用。');
+  const since = now() - 30 * 86400;
+  const first = await env.DB.prepare('SELECT MIN(created_at) m FROM referral_events').first();
+  const { results } = await env.DB.prepare(
+    `SELECT source, COUNT(*) starts, SUM(is_new_user) new_users, COUNT(DISTINCT user_id) users
+     FROM referral_events WHERE created_at>=? GROUP BY source ORDER BY starts DESC, source ASC LIMIT 30`)
+    .bind(since).all();
+  const fmtDate = t => new Date(t * 1000).toLocaleDateString('zh-CN',
+    { timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric' });
+  const head = `来源统计（近 30 天）\n统计起始日：${first?.m ? fmtDate(first.m) : '暂无记录'}`;
+  if (!results.length) return send(env, chatId, head + '\n\n近 30 天没有带来源参数的启动。');
+  const lines = results.map(r =>
+    `${r.source}：启动 ${r.starts} · 新用户 ${r.new_users || 0} · 去重用户 ${r.users}`);
+  const total = results.reduce((a, r) => a + r.starts, 0);
+  const totalNew = results.reduce((a, r) => a + (r.new_users || 0), 0);
+  return send(env, chatId, head + `\n合计：启动 ${total} · 新用户 ${totalNew}\n\n` + lines.join('\n'));
 }
 
 // --- Submitter-side edit / message / stats ---
@@ -731,6 +795,11 @@ async function handleCallback(env, cq) {
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id,text:'投稿到 '+tenantLabel(tenant)});
     return send(env, cq.from.id, `好，接下来你的投稿发到「${tenantLabel(tenant)}」，由该频道管理员审核。直接发内容就行。${guideBlock(env, tenant)}`);
   }
+  if (cq.data === 'submitguide') {
+    await tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
+    return send(env, cq.from.id,
+      '投稿说明：\n直接把内容发到这个私聊，文字、图片、视频、文件都可以。\n从某个频道的投稿链接进来，默认投到那个频道，由该频道管理员审核。\n署名还是匿名投稿后自己选。/my 查状态，/withdraw 编号 撤回，待审时编辑原消息或 /edit 改稿，/msg 编号 内容 给审核员留言。');
+  }
   if (cq.data === 'howto') {
     await tg(env,'answerCallbackQuery',{callback_query_id:cq.id});
     return tg(env, 'sendMessage', { chat_id: cq.from.id,
@@ -861,18 +930,29 @@ async function handleMessage(env, msg, base) {
   const cmd = (text.split(/\s+/)[0] || '').split('@')[0].toLowerCase();
   if (cmd === '/start' || cmd === '/help') {
     const arg = (text.split(/\s+/)[1] || '').trim();
-    const tm = /^t(\d+)$/.exec(arg);
+    // t<id> is the original tenant submit link; ch_<id> is the referral
+    // source a tenant's published-post footer carries. Both land on that
+    // tenant as the default target and are recorded as source ch_<id>.
+    const tm = /^t(\d+)$/.exec(arg) || /^ch_(\d+)$/.exec(arg);
     if (tm) {
       const tenant = await getTenant(env, Number(tm[1]));
-      if (!tenant || !tenant.active)
-        return send(env, chatId, '这个频道还没接入投稿，或者 bot 已被移出频道。');
-      await setUserTarget(env, userId, tenant.id);
-      if (isLegacy(env, tenant)) return send(env, chatId,
-        '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。' +
-        guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。');
-      return send(env, chatId,
-        `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。` +
-        guideBlock(env, tenant) + '\n/my 查状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。');
+      if (!tenant || !tenant.active) {
+        if (arg.startsWith('ch_')) await recordReferral(env, userId, arg, null);
+        else return send(env, chatId, '这个频道还没接入投稿，或者 bot 已被移出频道。');
+      } else {
+        await recordReferral(env, userId, `ch_${tenant.id}`, tenant.id);
+        await setUserTarget(env, userId, tenant.id);
+        const welcome = isLegacy(env, tenant)
+          ? '这里是主频道投稿。\n发：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。\n选中了会在频道公开体检，只拆正经工具。' +
+            guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。'
+          : `这里是「${tenantLabel(tenant)}」的投稿入口。直接发你要投的内容，文字、图片、视频、文件都可以，配一句说明更好。\n投稿由该频道管理员审核，选中后发到频道，署名还是匿名你自己选。` +
+            guideBlock(env, tenant) + '\n/my 查状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。';
+        return tg(env, 'sendMessage', { chat_id: chatId, text: welcome,
+          link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: entryRows(env) } });
+      }
+    } else if (arg) {
+      const source = validSource(arg);
+      if (source) await recordReferral(env, userId, source, null);
     }
     const tenant = await targetTenant(env, userId);
     const legacy = await legacyTenant(env);
@@ -885,12 +965,12 @@ async function handleMessage(env, msg, base) {
         rows.push([{ text: `投稿到「${tenantLabel(t)}」`, callback_data: `target:${t.id}` }]);
     if (legacy && tenant?.id === legacy.id && !mine.length)
       rows.push([{ text: '投稿给主频道', callback_data: `target:${legacy.id}` }]);
-    rows.push([{ text: '用在我自己的频道', callback_data: 'howto' }]);
+    rows.push(...entryRows(env));
     const where = tenant && !isLegacy(env, tenant)
       ? `你现在的投稿目标是「${tenantLabel(tenant)}」，直接发内容就会投到那里。想换目标点下面。`
       : '直接发内容，默认投到主频道：工具链接 + 卖给谁 + 现在收不收费，也可以发图片/视频/文件配说明，正文里带 #标签 会自动记下。选中了会在频道公开体检，只拆正经工具。';
     return tg(env, 'sendMessage', { chat_id: chatId,
-      text: where + guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。\n想用这个 bot 给自己频道收投稿，点「用在我自己的频道」。',
+      text: where + guideBlock(env, tenant) + '\n/my 查我的投稿状态，/withdraw 编号 撤回。\n改稿：待审时直接编辑原投稿消息，或回复它发 /edit 新内容。留言：/msg 编号 内容。统计：/me。',
       link_preview_options: NO_PREVIEW, reply_markup: { inline_keyboard: rows } });
   }
   if (cmd === '/mychannels' || cmd === '/mychannel') return sendMyChannels(env, chatId, userId);
@@ -927,6 +1007,7 @@ async function handleMessage(env, msg, base) {
   if (cmd === '/history' || cmd === '/records' || cmd === '/log')
     return sendHistory(env, chatId, userId, text.split(/\s+/)[1]);
   if (cmd === '/stats' || cmd === '/stat') return sendStats(env, chatId, userId);
+  if (cmd === '/sources' || cmd === '/source') return sendSources(env, chatId, userId);
   if (cmd === '/scheduled') return sendScheduled(env, chatId, userId);
   if (cmd === '/banned') return sendBanned(env, chatId, userId);
   if (cmd === '/withdraw') { const id=Number(text.split(/\s+/)[1]); if(!id) return send(env,chatId,'用法：/withdraw 编号');
@@ -1325,6 +1406,7 @@ export default {
           { command: 'admin', description: '审核待审投稿（管理员）' },
           { command: 'scheduled', description: '排期列表（管理员）' },
           { command: 'banned', description: '黑名单（管理员）' },
+          { command: 'sources', description: '来源统计（管理员）' },
         ] });
       await tg(env, 'setMyDescription', { description: '频道投稿审核 bot。读者从你的专属链接投稿，你在私聊点按钮审核发布，不用部署、不用服务器。把 bot 拉进你的频道设为管理员，再发 /mychannels 拿投稿链接。也可以给主频道 @yourchannel 投稿：工具链接 + 卖给谁 + 现在收不收费。' });
       await tg(env, 'setMyShortDescription', { short_description: '拉进频道就能收投稿，私聊点按钮审核。' });
