@@ -144,6 +144,19 @@ async function tg(env, method, body) {
 }
 const NO_PREVIEW = { is_disabled: true };
 const send = (env, chat_id, text) => tg(env, 'sendMessage', { chat_id, text, link_preview_options: NO_PREVIEW });
+// Review Mini App menu button: only for owners / channel admins, never for
+// plain submitters. Needs PUBLIC_BASE_URL (a stable HTTPS origin, e.g. a
+// custom domain); without it, fall back to the commands menu so self-hosted
+// deployments without a domain keep working.
+const publicBaseUrl = env => String(env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+const reviewMenuButton = env => publicBaseUrl(env)
+  ? { type: 'web_app', text: '审核', web_app: { url: publicBaseUrl(env) + '/admin' } }
+  : { type: 'commands' };
+async function setReviewMenu(env, userId) {
+  if (!userId) return null;
+  try { return await tg(env, 'setChatMenuButton', { chat_id: userId, menu_button: reviewMenuButton(env) }); }
+  catch { return null; }
+}
 
 const REJECT_REASONS=['不相关','广告推广','信息不全','已有同类','其他'];
 function normalizeTags(raw){
@@ -286,6 +299,7 @@ const sendNoChannel = (env, chatId) => tg(env, 'sendMessage', { chat_id: chatId,
 async function sendReviewList(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
   if (!tenants.length) return sendNoChannel(env, chatId);
+  await setReviewMenu(env, userId);
   const ids = tenants.map(t => t.id);
   const { results } = await env.DB.prepare(
     `SELECT ${SUB_COLS} ${SUB_JOIN} WHERE s.status IN ('pending','failed') AND s.tenant_id IN (${ids.map(() => '?').join(',')})
@@ -765,7 +779,7 @@ function tenantWelcome(env, tenant) {
     `你的专属投稿链接：\n${submitLink(env, tenant)}\n` +
     `把这个链接放进频道简介或置顶，读者点进来发内容，就会到你这里审核。\n\n` +
     `你现在直接发内容，就是测试投到自己频道。想投主频道，发 /start 切换。\n` +
-    `审核：有新投稿我会把审核卡发到这个私聊，点按钮发布或拒绝。也可以随时发 /review 看待审，/history 看记录，/stats 看统计。\n` +
+    `审核：有新投稿我会把审核卡发到这个私聊，点按钮发布或拒绝。左下角菜单按钮是审核页，也可以随时发 /review 看待审，/history 看记录，/stats 看统计。\n` +
     `自定义：/setguide 设置投稿格式提醒，投稿人进来先看到；/setfooter 设置发布时自动加的底部模板。发 /guide 或 /footer 查看当前内容。\n` +
     `注意：bot 必须是频道管理员并有发帖权限，被移出或降权后投稿会暂停。`;
 }
@@ -773,6 +787,7 @@ async function sendTenantWelcome(env, userId, tenant) {
   // The person who just connected a channel tests by sending content here;
   // default their target to their own channel, not the home channel.
   await setUserTarget(env, userId, tenant.id);
+  await setReviewMenu(env, userId);
   return tg(env, 'sendMessage', { chat_id: userId, text: tenantWelcome(env, tenant),
     link_preview_options: NO_PREVIEW,
     reply_markup: { inline_keyboard: [[{ text: `测试投稿到「${tenantLabel(tenant)}」`, callback_data: `target:${tenant.id}` }]] } });
@@ -795,6 +810,7 @@ async function handleMyChatMember(env, upd) {
 async function sendMyChannels(env, chatId, userId) {
   const tenants = await userTenants(env, userId);
   if (!tenants.length) return sendNoChannel(env, chatId);
+  await setReviewMenu(env, userId);
   const lines = ['你接入的频道：'];
   for (const t of tenants) {
     const pending = await env.DB.prepare(
@@ -1290,8 +1306,7 @@ export default {
       // Default menu/commands are for submitters; the review Mini App and
       // admin commands are scoped to owner chats only.
       const menu = await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } });
-      for (const oid of owners(env))
-        await tg(env, 'setChatMenuButton', { chat_id: oid, menu_button: { type: 'commands' } });
+      for (const oid of owners(env)) await setReviewMenu(env, oid);
       const publicCommands = [
         { command: 'start', description: '投稿说明' },
         { command: 'help', description: '投稿说明' },

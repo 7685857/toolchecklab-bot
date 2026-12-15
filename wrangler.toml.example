@@ -12,6 +12,9 @@ REVIEW_GROUP_ID = ""
 FOOTER_TEXT = ""
 BUTTON_TEXT = ""
 BUTTON_URL = ""
+# Stable HTTPS origin for the review Mini App menu button, e.g. "https://app.example.com".
+# Leave empty to keep the commands menu for everyone.
+PUBLIC_BASE_URL = ""
 
 [[d1_databases]]
 binding = "DB"

@@ -121,6 +121,7 @@ Copy `wrangler.toml.example` to `wrangler.toml`, fill in the `database_id` from 
 | `REVIEW_GROUP_ID` | no | Group notified about new home-channel submissions |
 | `FOOTER_TEXT` | no | Text appended to home-channel posts |
 | `BUTTON_TEXT` / `BUTTON_URL` | no | Default link button on home-channel posts |
+| `PUBLIC_BASE_URL` | no | Stable HTTPS origin (e.g. `https://app.example.com`); when set, owners and channel admins get a 审核 menu button opening the review Mini App at `/admin`. Empty = commands menu for everyone |
 
 **3. Set secrets and deploy**
 
