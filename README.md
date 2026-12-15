@@ -159,3 +159,7 @@ node --check src/index.js
 ## License
 
 [MIT](LICENSE)
+
+## Community
+
+This project is shared with the [LINUX DO](https://linux.do) community. Thanks to LINUX DO for the open-source promotion channel.

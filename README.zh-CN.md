@@ -159,3 +159,7 @@ node --check src/index.js
 ## 协议
 
 [MIT](LICENSE)
+
+## 社区
+
+本项目在 [LINUX DO](https://linux.do) 社区分享，认可 LINUX DO 社区。感谢 LINUX DO 提供开源推广渠道。
