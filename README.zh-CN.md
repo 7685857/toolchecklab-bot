@@ -21,6 +21,8 @@
 
 线上跑在[工具体检站 @toolchecklab](https://t.me/toolchecklab)，投稿入口 [@toolchecklab_bot](https://t.me/toolchecklab_bot)。代码就是线上这份，频道、管理员 ID 和数据库 ID 换成了占位，该频道的一次性发帖端点已剔除。
 
+易科 Ecoik 其他东西：[主站 ecoik.com](https://ecoik.com) · [到手计算器与拆解归档](https://tools.ecoik.com)
+
 ## 不用部署，直接用（多租户）
 
 托管的这个 bot 任何频道都能用，不用自己搭：
