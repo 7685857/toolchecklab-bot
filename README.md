@@ -21,6 +21,8 @@ The free tier is enough for a small channel — no Docker, no HTTPS setup of you
 
 Running in production for [工具体检站 @toolchecklab](https://t.me/toolchecklab), submissions via [@toolchecklab_bot](https://t.me/toolchecklab_bot). This is the same code, with channel, admin IDs and database ID replaced by placeholders, and one-off posting endpoints for that channel removed.
 
+More from Ecoik: [ecoik.com](https://ecoik.com) · [payout calculators & teardowns](https://tools.ecoik.com)
+
 ## Use it without deploying (multi-tenant)
 
 The hosted bot serves any channel. No server, no setup on your side:
