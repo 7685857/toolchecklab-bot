@@ -11,7 +11,7 @@
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Cloudflare D1](https://img.shields.io/badge/Cloudflare-D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/d1/)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
-[![Server](https://img.shields.io/badge/server-none%20required-brightgreen.svg)](#部署)
+[![Server](https://img.shields.io/badge/server-none%20required-brightgreen.svg)](#自己部署一份)
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -77,8 +77,6 @@ flowchart LR
 | 统计 | 每频道订阅数快照、通过率、常用标签 |
 | 模板 | 每频道投稿说明 `/setguide`（投稿入口先提醒格式）、每频道页脚 `/setfooter`（发布自动加底部） |
 | 主频道 | 默认页脚 `FOOTER_TEXT`（可被频道自定义覆盖）、审核群通知、Mini App 审核页 |
-
-没做的：阅读量 Bot API 拿不到，只有订阅数。
 
 ## 命令
 
@@ -154,6 +152,13 @@ wrangler deploy
 访客的默认投稿目标。owner 用 `/sources` 看近 30 天各来源启动数和新用户数。
 不发广播、不强制关注，/start 欢迎的入口按钮就是全部漏斗。
 
+## 已知边界
+
+- 阅读量 Bot API 拿不到，只有订阅数。
+- 定时只有「立即发 / 1 小时后发」，Cron 扫队列发布，精度约 5 分钟。
+- 限频 3 条/小时、10 条/天，跨频道合计；7 天内重复投稿拦截。
+- 审核在聊天里点按钮。Mini App 审核页只给主频道，国内打开 `workers.dev` 不稳，要用就绑自己的域名。
+
 ## 本地检查
 
 ```bash
@@ -166,6 +171,25 @@ node --check src/index.js
 - Mini App 的 `initData` 在服务端校验 HMAC 和过期时间，不信前端传的用户信息。
 - webhook 带 `secret_token` 校验。
 - 媒体只存 `file_id` 引用，不下载、不转存。
+
+## 常见问题
+
+**收费吗？**
+托管版拉进频道免费。自部署跑在 Cloudflare Workers + D1，免费额度够小频道用，超了直接付给 Cloudflare。
+
+**投稿数据存哪？**
+存 D1：投稿文字、状态、媒体 `file_id` 引用。媒体不下载、不转存。来源统计只记用户 ID、来源、时间，不记消息内容。
+
+**和 TelePost 有什么区别？**
+TelePost 功能更全（Mini App、HTTP API、独立程序），跑在自己的机器或服务器上。这个 bot 功能少一些，但不用服务器：托管版拉进频道就能用，自部署走 Workers 免费额度。按你要功能还是要零运维选。
+
+**国内审核要翻墙吗？**
+审核在 bot 私聊里点按钮，不用加载网页。只有可选的 Mini App 审核页需要能打开的域名。
+
+## 反馈
+
+Bug 和功能建议走 [GitHub Issues](https://github.com/ecoik/toolchecklab-bot/issues)。
+其他问题发 <hello@ecoik.com>，工作日 48 小时内回复。
 
 ## 协议
 

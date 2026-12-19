@@ -11,7 +11,7 @@ The free tier is enough for a small channel — no Docker, no HTTPS setup of you
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![Cloudflare D1](https://img.shields.io/badge/Cloudflare-D1-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/d1/)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram-Bot%20API-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
-[![Server](https://img.shields.io/badge/server-none%20required-brightgreen.svg)](#deploy)
+[![Server](https://img.shields.io/badge/server-none%20required-brightgreen.svg)](#deploy-your-own)
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -77,8 +77,6 @@ Review happens in chat, not a web page — no Mini App needs to load. A Mini App
 | Stats | Subscriber-count snapshots per channel, approval rate, top tags |
 | Templates | Per-channel submission guide (`/setguide`) shown at the submission entrance, and per-channel footer (`/setfooter`) appended on publish |
 | Home channel | Default footer (`FOOTER_TEXT`, overridable per channel), optional review-group alerts, Mini App review page |
-
-Not included: view counts. The Bot API does not expose them, so only subscriber counts are tracked.
 
 ## Commands
 
@@ -156,6 +154,13 @@ that channel as the visitor's default submission target. The owner reads
 the last 30 days by source with `/sources`. No broadcast, no forced follow:
 the entry buttons on the /start welcome are the whole funnel.
 
+## Limits
+
+- No view counts: the Bot API does not expose them. Only subscriber counts are tracked.
+- Scheduling is "now or 1 hour out" from the review card; a cron sweep publishes what's due, so timing is accurate to about 5 minutes.
+- Rate limits: 3 submissions per hour, 10 per day, counted across channels. Duplicates within 7 days are blocked.
+- Review is button-based in chat. The Mini App review page is home-channel only, and `workers.dev` is unreliable from mainland China — bind your own domain if you need it.
+
 ## Local check
 
 ```bash
@@ -168,6 +173,25 @@ node --check src/index.js
 - The Mini App's `initData` is verified server-side (HMAC and expiry); user info from the frontend is never trusted.
 - The webhook checks `secret_token`.
 - Media is referenced by `file_id` only; nothing is downloaded or re-hosted.
+
+## FAQ
+
+**Is it free?**
+The hosted bot is free to add to your channel. Self-hosting runs on Cloudflare Workers + D1; the free tier is enough for a small channel, and you pay Cloudflare directly if you outgrow it.
+
+**Where does submission data live?**
+In D1: submission text, status, and media `file_id` references. Media is never downloaded or re-hosted. Referral tracking stores user ID, source, and time only — never message content.
+
+**How is this different from TelePost?**
+TelePost does more (Mini App, HTTP API, standalone binaries) and runs on your own machine or server. This bot does less and needs no server at all: add the hosted bot as admin, or deploy to Workers' free tier. Pick by whether you want features or zero operations.
+
+**Can admins in mainland China review without a VPN?**
+Review happens with inline buttons in the bot DM, so no web page has to load. Only the optional Mini App review page needs a reachable domain.
+
+## Feedback
+
+Bugs and feature requests: [GitHub Issues](https://github.com/ecoik/toolchecklab-bot/issues).
+Questions: <hello@ecoik.com> (replies within two business days).
 
 ## License
 
